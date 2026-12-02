@@ -7,6 +7,9 @@ const {
   updateLead,
   deleteLead,
   convertLead,
+  getLeadFieldConfig,
+  updateLeadFieldConfig,
+  resetLeadFieldConfig,
   getDeals,
   createDeal,
   updateDeal,
@@ -22,6 +25,12 @@ router.use(protect);
 
 // Analytics & Summary
 router.get('/stats', getCRMStats);
+
+// Lead Dynamic Fields Config
+router.route('/lead-fields')
+  .get(getLeadFieldConfig)
+  .put(updateLeadFieldConfig);
+router.post('/lead-fields/reset', resetLeadFieldConfig);
 
 // Leads
 router.route('/leads')

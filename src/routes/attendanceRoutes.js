@@ -9,6 +9,7 @@ const {
   getAllAttendance,
   getTodayStatus,
   getDailyAttendanceOverview,
+  getMonthlyAttendanceOverview,
   editOrMarkAttendance,
   getAttendanceAuditLogs,
 } = require('../controllers/attendanceController');
@@ -47,6 +48,7 @@ router.get('/my-report', getMyAttendance);
 
 // Office-wide attendance monitoring & manual corrections
 router.get('/daily-overview', authorizePermission('attendance', 'view'), getDailyAttendanceOverview);
+router.get('/monthly-overview', authorizePermission('attendance', 'view'), getMonthlyAttendanceOverview);
 router.post('/manual-edit', authorizePermission('attendance', 'edit'), editOrMarkAttendance);
 router.get('/audit-logs', authorizePermission('attendance', 'view'), getAttendanceAuditLogs);
 router.get('/all', authorizePermission('attendance', 'view'), getAllAttendance);

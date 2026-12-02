@@ -357,6 +357,21 @@ const getConversations = async (req, res) => {
 };
 
 
+// @desc    Get total unread direct message count for logged-in user
+// @route   GET /api/chat/unread-count
+// @access  Private
+const getUnreadCount = async (req, res) => {
+  try {
+    const unreadCount = await Message.countDocuments({
+      receiver: req.user._id,
+      read: false,
+    });
+    res.json({ unreadCount });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
 module.exports = {
   getMessages,
   sendMessage,
@@ -366,5 +381,6 @@ module.exports = {
   updateGroup,
   getUserGroups,
   getGroupMessages,
-  getConversations
+  getConversations,
+  getUnreadCount,
 };

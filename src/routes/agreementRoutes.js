@@ -1,55 +1,45 @@
 const express = require('express');
 const router = express.Router();
 const {
-  getAgreementConfig,
-  updateAgreementConfig,
-  testAgreementConnection,
-  getCompanySignerUsers,
-  getTemplates,
-  getTemplateById,
-  createOrUpdateTemplate,
-  deleteTemplate,
-  initiateAgreement,
+  getAgreementEmployees,
+  uploadAgreementLetterhead,
   getAgreements,
+  getMyAgreements,
   getAgreementById,
-  checkAgreementStatus,
-  getAgreementStats,
-  renderAgreementDocument,
+  createAgreement,
+  updateAgreement,
+  deleteAgreement,
+  signAgreementByEmployee,
+  raiseAgreementObjection,
+  renderAgreementPrintableView,
 } = require('../controllers/agreementController');
 const { protect } = require('../middleware/authMiddleware');
+const upload = require('../middleware/uploadMiddleware');
 
-// Public printable agreement document view & download (accessible without auth header for direct PDF view in new tab)
-router.get('/:agreement_id/view', renderAgreementDocument);
-router.get('/:agreement_id/pdf', renderAgreementDocument);
-router.get('/:agreement_id/document', renderAgreementDocument);
+// Public printable A4 document view
+router.get('/:id/view', renderAgreementPrintableView);
 
 router.use(protect);
 
-// Gateway configuration
-router.get('/config', getAgreementConfig);
-router.put('/config', updateAgreementConfig);
-router.post('/config/test', testAgreementConnection);
+// Admin helpers & letterhead upload
+router.get('/employees', getAgreementEmployees);
+router.post('/upload-letterhead', upload.single('letterhead'), uploadAgreementLetterhead);
 
-// Metrics & Stats
-router.get('/stats', getAgreementStats);
+// Employee-only agreements list
+router.get('/my', getMyAgreements);
 
-// Templates & Designer
-router.get('/signers/users', getCompanySignerUsers);
-router.route('/templates')
-  .get(getTemplates)
-  .post(createOrUpdateTemplate);
-
-router.route('/templates/:id')
-  .get(getTemplateById)
-  .delete(deleteTemplate);
-
-// Agreements generation & tracking
+// CRUD (Admin creates/edits; Employees strictly blocked from editing)
 router.route('/')
-  .get(getAgreements);
+  .get(getAgreements)
+  .post(createAgreement);
 
-router.post('/initiate', initiateAgreement);
+router.route('/:id')
+  .get(getAgreementById)
+  .put(updateAgreement)
+  .delete(deleteAgreement);
 
-router.get('/:id', getAgreementById);
-router.get('/:agreement_id/status', checkAgreementStatus);
+// Employee one-time sign & objection submission
+router.post('/:id/sign', signAgreementByEmployee);
+router.post('/:id/objection', raiseAgreementObjection);
 
 module.exports = router;

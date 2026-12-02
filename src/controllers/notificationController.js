@@ -53,8 +53,35 @@ const markAllAsRead = async (req, res) => {
   }
 };
 
+// @desc    Mark notifications matching a module path prefix as read
+// @route   PUT /api/notifications/mark-module-read
+// @access  Private
+const markModuleAsRead = async (req, res) => {
+  try {
+    const { modulePath } = req.body;
+    if (!modulePath) {
+      return res.status(400).json({ message: 'modulePath is required' });
+    }
+
+    const escaped = String(modulePath).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    await Notification.updateMany(
+      {
+        user: req.user._id,
+        isRead: false,
+        link: { $regex: escaped, $options: 'i' },
+      },
+      { $set: { isRead: true } }
+    );
+
+    res.json({ success: true });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
 module.exports = {
   getNotifications,
   markAsRead,
-  markAllAsRead
+  markAllAsRead,
+  markModuleAsRead,
 };

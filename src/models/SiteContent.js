@@ -191,8 +191,18 @@ You may cancel your subscription at any time. Your portal access will remain act
       ]
     },
     paymentGateway: {
+      activeGateway: {
+        type: String,
+        enum: ['razorpay', 'cashfree', 'both'],
+        default: 'razorpay',
+      },
+      razorpayEnabled: { type: Boolean, default: false },
       razorpayKeyId: { type: String, default: '' },
       razorpayKeySecret: { type: String, default: '' },
+      cashfreeEnabled: { type: Boolean, default: false },
+      cashfreeAppId: { type: String, default: '' },
+      cashfreeSecretKey: { type: String, default: '' },
+      cashfreeMode: { type: String, enum: ['sandbox', 'production'], default: 'sandbox' },
       isEnabled: { type: Boolean, default: false },
       currency: { type: String, default: 'INR' }
     },

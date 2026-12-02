@@ -11,7 +11,8 @@ const {
   updateGroup,
   getUserGroups,
   getGroupMessages,
-  getConversations
+  getConversations,
+  getUnreadCount
 } = require('../controllers/chatController');
 const { protect, authorizeRoles } = require('../middleware/authMiddleware');
 
@@ -31,8 +32,9 @@ const upload = multer({
 
 router.use(protect); // All chat routes require authentication
 
-// Get all conversations (WhatsApp like sidebar)
+// Get all conversations (WhatsApp like sidebar) & unread count
 router.get('/conversations', getConversations);
+router.get('/unread-count', getUnreadCount);
 
 // Chat group routes
 router.post('/groups', upload.single('groupIcon'), createGroup); 

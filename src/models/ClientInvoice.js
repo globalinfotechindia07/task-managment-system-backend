@@ -1,5 +1,26 @@
 const mongoose = require('mongoose');
 
+const taxBreakdownItemSchema = new mongoose.Schema(
+  {
+    name: {
+      type: String,
+      required: true,
+      trim: true,
+    },
+    rate: {
+      type: Number,
+      required: true,
+      min: 0,
+    },
+    amount: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+  },
+  { _id: false }
+);
+
 const invoiceItemSchema = new mongoose.Schema({
   description: {
     type: String,
@@ -31,6 +52,18 @@ const invoiceItemSchema = new mongoose.Schema({
     type: Number,
     required: true,
     min: 0,
+  },
+  taxSlabId: {
+    type: String,
+    default: '',
+  },
+  taxSlabName: {
+    type: String,
+    default: '',
+  },
+  taxComponents: {
+    type: [taxBreakdownItemSchema],
+    default: [],
   },
   gstRate: {
     type: Number,
@@ -150,7 +183,19 @@ const clientInvoiceSchema = new mongoose.Schema(
     },
     isInterstate: {
       type: Boolean,
-      default: false, // If true => IGST, if false => CGST + SGST
+      default: false, // If true => IGST / Inter-State rules, if false => Intra-State rules
+    },
+    taxSlabId: {
+      type: String,
+      default: '',
+    },
+    taxSlabName: {
+      type: String,
+      default: 'Standard GST',
+    },
+    taxBreakdown: {
+      type: [taxBreakdownItemSchema],
+      default: [],
     },
     cgstRate: {
       type: Number,

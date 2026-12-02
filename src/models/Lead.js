@@ -44,23 +44,17 @@ const leadSchema = new mongoose.Schema(
     },
     source: {
       type: String,
-      enum: [
-        'Website',
-        'LinkedIn',
-        'Referral',
-        'Cold Call',
-        'Google Ads',
-        'Social Media',
-        'Email Campaign',
-        'Walk-In',
-        'Other',
-      ],
+      trim: true,
       default: 'Website',
     },
     priority: {
       type: String,
-      enum: ['Low', 'Medium', 'High', 'Urgent'],
+      trim: true,
       default: 'Medium',
+    },
+    customFields: {
+      type: mongoose.Schema.Types.Mixed,
+      default: {},
     },
     assignedTo: {
       type: mongoose.Schema.Types.ObjectId,

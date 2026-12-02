@@ -1,10 +1,11 @@
 const Lead = require('../models/Lead');
+const LeadFieldConfig = require('../models/LeadFieldConfig');
 const Deal = require('../models/Deal');
 const Customer = require('../models/Customer');
 
 // Helper to extract companyId from request
 const getCompanyId = (req) => {
-  return (req.user?.company?._id || req.user?.company || req.companyId)?.toString();
+  return (req.companyId || req.user?.company?._id || req.user?.company)?.toString();
 };
 
 // ===================== CRM STATS & OVERVIEW =====================
@@ -119,7 +120,10 @@ exports.getLeads = async (req, res) => {
           l.companyName?.toLowerCase().includes(term) ||
           l.email?.toLowerCase().includes(term) ||
           l.phone?.toLowerCase().includes(term) ||
-          l.title?.toLowerCase().includes(term)
+          l.title?.toLowerCase().includes(term) ||
+          Object.values(l.customFields || {}).some((val) =>
+            String(val || '').toLowerCase().includes(term)
+          )
       );
     }
 
@@ -127,6 +131,126 @@ exports.getLeads = async (req, res) => {
   } catch (err) {
     console.error('Error fetching leads:', err);
     res.status(500).json({ message: err.message || 'Failed to fetch leads' });
+  }
+};
+
+// ===================== DYNAMIC LEAD FIELDS CONFIG =====================
+exports.getLeadFieldConfig = async (req, res) => {
+  try {
+    const companyId = getCompanyId(req);
+    if (!companyId) return res.status(400).json({ message: 'Company context required' });
+
+    let config = await LeadFieldConfig.findOne({ company: companyId });
+    if (!config) {
+      config = await LeadFieldConfig.create({
+        company: companyId,
+        fields: LeadFieldConfig.getDefaultFields(),
+        updatedBy: req.user?._id,
+      });
+    }
+
+    const sortedFields = [...(config.fields || [])].sort(
+      (a, b) => (a.order ?? 0) - (b.order ?? 0)
+    );
+    res.json({ success: true, fields: sortedFields, config });
+  } catch (err) {
+    console.error('Error fetching lead field config:', err);
+    res.status(500).json({ message: err.message || 'Failed to fetch lead form fields' });
+  }
+};
+
+exports.updateLeadFieldConfig = async (req, res) => {
+  try {
+    const companyId = getCompanyId(req);
+    if (!companyId) return res.status(400).json({ message: 'Company context required' });
+
+    const { fields } = req.body;
+    if (!Array.isArray(fields) || fields.length === 0) {
+      return res.status(400).json({ message: 'At least one form field is required' });
+    }
+
+    const validTypes = ['text', 'email', 'tel', 'number', 'select', 'textarea', 'date'];
+    const validSpans = ['half', 'third', 'full'];
+    const seenKeys = new Set();
+
+    const sanitizedFields = [];
+    for (let idx = 0; idx < fields.length; idx++) {
+      const f = fields[idx];
+      const label = String(f?.label || '').trim();
+      if (!label) {
+        return res.status(400).json({ message: `Field at row ${idx + 1} is missing a label` });
+      }
+      let key = String(f?.key || '').trim();
+      if (!key) {
+        key =
+          'custom_' +
+          label
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, '_')
+            .replace(/^_+|_+$/g, '');
+      }
+      while (seenKeys.has(key)) {
+        key = `${key}_${idx}`;
+      }
+      seenKeys.add(key);
+
+      const cleanOptions = Array.isArray(f.options)
+        ? f.options.map((o) => String(o).trim()).filter(Boolean)
+        : typeof f.options === 'string'
+        ? f.options
+            .split(',')
+            .map((o) => o.trim())
+            .filter(Boolean)
+        : [];
+
+      const isPrimaryName = key === 'name';
+      sanitizedFields.push({
+        key,
+        label,
+        type: validTypes.includes(f.type) ? f.type : 'text',
+        placeholder: String(f.placeholder || '').trim(),
+        required: isPrimaryName ? true : Boolean(f.required),
+        enabled: isPrimaryName ? true : f.enabled !== false,
+        colSpan: validSpans.includes(f.colSpan) ? f.colSpan : 'half',
+        options: cleanOptions,
+        isSystem: Boolean(f.isSystem),
+        order: idx,
+      });
+    }
+
+    const config = await LeadFieldConfig.findOneAndUpdate(
+      { company: companyId },
+      {
+        $set: {
+          fields: sanitizedFields,
+          updatedBy: req.user?._id,
+        },
+      },
+      { upsert: true, new: true }
+    );
+
+    res.json({ success: true, fields: config.fields, config });
+  } catch (err) {
+    console.error('Error updating lead field config:', err);
+    res.status(500).json({ message: err.message || 'Failed to update lead fields' });
+  }
+};
+
+exports.resetLeadFieldConfig = async (req, res) => {
+  try {
+    const companyId = getCompanyId(req);
+    if (!companyId) return res.status(400).json({ message: 'Company context required' });
+
+    const defaults = LeadFieldConfig.getDefaultFields();
+    const config = await LeadFieldConfig.findOneAndUpdate(
+      { company: companyId },
+      { $set: { fields: defaults, updatedBy: req.user?._id } },
+      { upsert: true, new: true }
+    );
+    res.json({ success: true, fields: config.fields, config });
+  } catch (err) {
+    console.error('Error resetting lead field config:', err);
+    res.status(500).json({ message: err.message || 'Failed to reset lead fields' });
   }
 };
 
@@ -148,6 +272,7 @@ exports.createLead = async (req, res) => {
       assignedTo,
       notes,
       followUpDate,
+      customFields = {},
     } = req.body;
 
     if (!name || !name.trim()) {
@@ -163,11 +288,12 @@ exports.createLead = async (req, res) => {
       title: title?.trim() || '',
       value: Number(value) || 0,
       status,
-      source,
-      priority,
+      source: String(source || 'Website').trim() || 'Website',
+      priority: String(priority || 'Medium').trim() || 'Medium',
       assignedTo: assignedTo || req.user._id,
       notes: notes?.trim() || '',
       followUpDate: followUpDate || null,
+      customFields: customFields && typeof customFields === 'object' ? customFields : {},
     });
 
     const populatedLead = await Lead.findById(lead._id).populate('assignedTo', 'name email designation');
@@ -198,6 +324,7 @@ exports.updateLead = async (req, res) => {
       'assignedTo',
       'notes',
       'followUpDate',
+      'customFields',
     ];
 
     allowedFields.forEach((field) => {
@@ -205,6 +332,9 @@ exports.updateLead = async (req, res) => {
         lead[field] = req.body[field];
       }
     });
+    if (req.body.customFields !== undefined) {
+      lead.markModified('customFields');
+    }
 
     await lead.save();
     const updatedLead = await Lead.findById(lead._id)

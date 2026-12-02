@@ -7,6 +7,11 @@ const {
   deleteUser,
   getUserPermissionsHandler,
   updateUserPermissionsHandler,
+  getUserDetails,
+  assignStaffAsset,
+  updateStaffAsset,
+  deleteStaffAsset,
+  deactivateUserWithClearance,
 } = require('../controllers/userController');
 const { protect, authorizePermission } = require('../middleware/authMiddleware');
 
@@ -15,6 +20,13 @@ router.use(protect);
 router.route('/')
   .get(authorizePermission('users', 'view'), getUsers)
   .post(authorizePermission('users', 'create'), createUser);
+
+router.get('/:id/details', authorizePermission('users', 'view'), getUserDetails);
+router.post('/:id/deactivate', authorizePermission('users', 'edit'), deactivateUserWithClearance);
+
+router.post('/:id/assets', authorizePermission('users', 'edit'), assignStaffAsset);
+router.put('/:id/assets/:assetId', authorizePermission('users', 'edit'), updateStaffAsset);
+router.delete('/:id/assets/:assetId', authorizePermission('users', 'edit'), deleteStaffAsset);
 
 router.route('/:id/permissions')
   .get(authorizePermission('users', 'view'), getUserPermissionsHandler)

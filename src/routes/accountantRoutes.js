@@ -12,6 +12,10 @@ const {
   getClientPaymentById,
   getClientLedger,
   getGstTaxReport,
+  getGstConfig,
+  updateGstConfig,
+  upsertGstSlab,
+  deleteGstSlab,
 } = require('../controllers/accountantController');
 const { protect } = require('../middleware/authMiddleware');
 
@@ -19,6 +23,13 @@ router.use(protect);
 
 // Financial Dashboard & Overview
 router.get('/summary', getAccountantSummary);
+
+// Dynamic GST Configuration (Tax Names, Percentages & Slabs)
+router.route('/gst-config')
+  .get(getGstConfig)
+  .put(updateGstConfig);
+router.post('/gst-config/slabs', upsertGstSlab);
+router.delete('/gst-config/slabs/:slabId', deleteGstSlab);
 
 // Client Invoices
 router.route('/invoices')

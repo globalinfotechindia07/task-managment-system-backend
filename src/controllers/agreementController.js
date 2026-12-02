@@ -1,915 +1,196 @@
-const crypto = require('crypto');
-const AgreementConfig = require('../models/AgreementConfig');
-const AgreementTemplate = require('../models/AgreementTemplate');
 const Agreement = require('../models/Agreement');
+const Company = require('../models/Company');
 const User = require('../models/User');
+const Notification = require('../models/Notification');
+const { sendRealTimeNotification } = require('../utils/socketService');
+const { logAudit } = require('../utils/auditLogger');
 
-// Helper to extract unique variables from text/HTML: {{variable_name}}
-const extractVariables = (content) => {
-  if (!content || typeof content !== 'string') return [];
-  const matches = [...content.matchAll(/\{\{([a-zA-Z0-9_\s-]+)\}\}/g)];
-  const set = new Set();
-  matches.forEach((m) => {
-    if (m[1]) {
-      const clean = m[1].trim().replace(/\s+/g, '_');
-      if (clean) set.add(clean);
-    }
-  });
-  return Array.from(set);
+const getCompanyId = (req) => req.companyId || req.user?.company?._id || req.user?.company;
+
+const isAgreementAdmin = (user) => {
+  if (!user) return false;
+  const r = (user.role || '').toLowerCase();
+  if (['admin', 'super admin', 'cto', 'hr manager', 'hr'].includes(r)) return true;
+  if (user.permissions?.agreements?.create || user.permissions?.agreements?.edit) return true;
+  return false;
 };
 
-// Helper to mask sensitive API key
-const maskApiKey = (key) => {
-  if (!key || key.length < 10) return key ? '****' : '';
-  return key.slice(0, 7) + '...' + key.slice(-4);
-};
-
-// Helper to get active environment config and endpoints
-const getActiveEnvConfig = (config) => {
-  const env = config?.environment === 'production' ? 'production' : 'sandbox';
-  const envData = config?.[env] || {};
-  let apiKey = envData.apiKey || config?.apiKey || '';
-  if (!apiKey && env === 'sandbox') {
-    apiKey = 'ak_test_eagreement_38cf5de743c4b8dc379a257e9b9d';
-  }
-  const baseUrl = (envData.baseUrl || config?.baseUrl || 'https://backend.chitraguptccrms.com/api/v1').replace(/\/+$/, '');
-  // Gateway dispatch is ALWAYS active so requests genuinely hit the configured Gateway APIs
-  const isEnabled = true;
-
-  const defEndpoints = {
-    fetchTemplates: {
-      name: envData.endpoints?.fetchTemplates?.name || 'Fetch Templates API',
-      method: (envData.endpoints?.fetchTemplates?.method || 'GET').toUpperCase(),
-      url: envData.endpoints?.fetchTemplates?.url || `${baseUrl}/${env}/agreements/templates`,
-      description: envData.endpoints?.fetchTemplates?.description || 'Fetches active agreement templates and requirements',
-    },
-    createTemplate: {
-      name: envData.endpoints?.createTemplate?.name || 'Create Template API',
-      method: (envData.endpoints?.createTemplate?.method || 'POST').toUpperCase(),
-      url: envData.endpoints?.createTemplate?.url || `${baseUrl}/${env}/agreements/templates`,
-      description: envData.endpoints?.createTemplate?.description || 'Creates or updates agreement templates on gateway',
-    },
-    initiateAgreement: {
-      name: envData.endpoints?.initiateAgreement?.name || 'Initiate Agreement API',
-      method: (envData.endpoints?.initiateAgreement?.method || 'POST').toUpperCase(),
-      url: envData.endpoints?.initiateAgreement?.url || `${baseUrl}/${env}/agreements/initiate`,
-      description: envData.endpoints?.initiateAgreement?.description || 'Generates agreement with dynamic variables and parties',
-    },
-    checkStatus: {
-      name: envData.endpoints?.checkStatus?.name || 'Agreement Status API',
-      method: (envData.endpoints?.checkStatus?.method || 'GET').toUpperCase(),
-      url: envData.endpoints?.checkStatus?.url || `${baseUrl}/${env}/agreements/:agreement_id/status`,
-      description: envData.endpoints?.checkStatus?.description || 'Checks digital signature details, eSign audit trail and signed PDF URL',
-    },
-  };
-
-  return {
-    env,
-    apiKey,
-    baseUrl,
-    isEnabled,
-    endpoints: defEndpoints,
-  };
-};
-
-// Format config response for UI
-const formatConfigResponse = (config) => {
-  const sb = config.sandbox || {};
-  const prod = config.production || {};
-
-  return {
-    _id: config._id,
-    environment: config.environment || 'sandbox',
-    isEnabled: Boolean(config.isEnabled),
-    autoSyncTemplates: Boolean(config.autoSyncTemplates),
-
-    sandbox: {
-      apiKeyMasked: maskApiKey(sb.apiKey || config.apiKey),
-      hasApiKey: Boolean((sb.apiKey || config.apiKey || '').trim().length > 5),
-      baseUrl: sb.baseUrl || 'https://backend.chitraguptccrms.com/api/v1',
-      isEnabled: sb.isEnabled !== false,
-      lastTestedAt: sb.lastTestedAt || config.lastTestedAt,
-      lastTestStatus: sb.lastTestStatus || config.lastTestStatus || 'NEVER_TESTED',
-      lastTestMessage: sb.lastTestMessage || config.lastTestMessage || '',
-      endpoints: {
-        fetchTemplates: {
-          name: sb.endpoints?.fetchTemplates?.name || 'Fetch Templates API',
-          method: sb.endpoints?.fetchTemplates?.method || 'GET',
-          url: sb.endpoints?.fetchTemplates?.url || 'https://backend.chitraguptccrms.com/api/v1/sandbox/agreements/templates',
-          description: sb.endpoints?.fetchTemplates?.description || 'Fetches active agreement templates and requirements',
-        },
-        createTemplate: {
-          name: sb.endpoints?.createTemplate?.name || 'Create Template API',
-          method: sb.endpoints?.createTemplate?.method || 'POST',
-          url: sb.endpoints?.createTemplate?.url || 'https://backend.chitraguptccrms.com/api/v1/sandbox/agreements/templates',
-          description: sb.endpoints?.createTemplate?.description || 'Creates or updates agreement templates on gateway',
-        },
-        initiateAgreement: {
-          name: sb.endpoints?.initiateAgreement?.name || 'Initiate Agreement API',
-          method: sb.endpoints?.initiateAgreement?.method || 'POST',
-          url: sb.endpoints?.initiateAgreement?.url || 'https://backend.chitraguptccrms.com/api/v1/sandbox/agreements/initiate',
-          description: sb.endpoints?.initiateAgreement?.description || 'Generates agreement with dynamic variables and parties',
-        },
-        checkStatus: {
-          name: sb.endpoints?.checkStatus?.name || 'Agreement Status API',
-          method: sb.endpoints?.checkStatus?.method || 'GET',
-          url: sb.endpoints?.checkStatus?.url || 'https://backend.chitraguptccrms.com/api/v1/sandbox/agreements/:agreement_id/status',
-          description: sb.endpoints?.checkStatus?.description || 'Checks Aadhaar eSign verification and signed PDF link',
-        },
-      },
-    },
-
-    production: {
-      apiKeyMasked: maskApiKey(prod.apiKey),
-      hasApiKey: Boolean((prod.apiKey || '').trim().length > 5),
-      baseUrl: prod.baseUrl || 'https://backend.chitraguptccrms.com/api/v1',
-      isEnabled: Boolean(prod.isEnabled),
-      lastTestedAt: prod.lastTestedAt,
-      lastTestStatus: prod.lastTestStatus || 'NEVER_TESTED',
-      lastTestMessage: prod.lastTestMessage || '',
-      endpoints: {
-        fetchTemplates: {
-          name: prod.endpoints?.fetchTemplates?.name || 'Fetch Templates API',
-          method: prod.endpoints?.fetchTemplates?.method || 'GET',
-          url: prod.endpoints?.fetchTemplates?.url || 'https://backend.chitraguptccrms.com/api/v1/production/agreements/templates',
-          description: prod.endpoints?.fetchTemplates?.description || 'Fetches legally binding production templates',
-        },
-        createTemplate: {
-          name: prod.endpoints?.createTemplate?.name || 'Create Template API',
-          method: prod.endpoints?.createTemplate?.method || 'POST',
-          url: prod.endpoints?.createTemplate?.url || 'https://backend.chitraguptccrms.com/api/v1/production/agreements/templates',
-          description: prod.endpoints?.createTemplate?.description || 'Publishes production agreement templates',
-        },
-        initiateAgreement: {
-          name: prod.endpoints?.initiateAgreement?.name || 'Initiate Agreement API',
-          method: prod.endpoints?.initiateAgreement?.method || 'POST',
-          url: prod.endpoints?.initiateAgreement?.url || 'https://backend.chitraguptccrms.com/api/v1/production/agreements/initiate',
-          description: prod.endpoints?.initiateAgreement?.description || 'Initiates legally binding Aadhaar eSign agreement',
-        },
-        checkStatus: {
-          name: prod.endpoints?.checkStatus?.name || 'Agreement Status API',
-          method: prod.endpoints?.checkStatus?.method || 'GET',
-          url: prod.endpoints?.checkStatus?.url || 'https://backend.chitraguptccrms.com/api/v1/production/agreements/:agreement_id/status',
-          description: prod.endpoints?.checkStatus?.description || 'Retrieves legal audit certificate and signed PDF',
-        },
-      },
-    },
-  };
-};
-
-// @desc    Get agreement gateway integration settings for company
-// @route   GET /api/agreements/config
-// @access  Private (Admin, Super Admin)
-const getAgreementConfig = async (req, res) => {
+const notifyUser = async ({ userId, companyId, title, message, link }) => {
+  if (!userId) return;
   try {
-    const companyId = req.companyId || req.user.company?._id || req.user.company;
-    let config = await AgreementConfig.findOne({ company: companyId });
-
-    if (!config) {
-      config = await AgreementConfig.create({
-        company: companyId,
-        environment: 'sandbox',
-        isEnabled: false,
-      });
-    }
-
-    res.json({
-      success: true,
-      data: formatConfigResponse(config),
-    });
-  } catch (err) {
-    res.status(500).json({ success: false, message: err.message });
-  }
-};
-
-// @desc    Update agreement gateway integration settings (Sandbox & Production 4 APIs)
-// @route   PUT /api/agreements/config
-// @access  Private (Admin, Super Admin)
-const updateAgreementConfig = async (req, res) => {
-  try {
-    const companyId = req.companyId || req.user.company?._id || req.user.company;
-    const {
-      environment,
-      isEnabled,
-      autoSyncTemplates,
-      sandbox,
-      production,
-      apiKey, // legacy support
-    } = req.body;
-
-    let config = await AgreementConfig.findOne({ company: companyId });
-    if (!config) {
-      config = new AgreementConfig({ company: companyId });
-    }
-
-    if (environment && ['sandbox', 'production'].includes(environment)) {
-      config.environment = environment;
-    }
-    if (typeof isEnabled === 'boolean') {
-      config.isEnabled = isEnabled;
-    }
-    if (typeof autoSyncTemplates === 'boolean') {
-      config.autoSyncTemplates = autoSyncTemplates;
-    }
-
-    // Update Sandbox settings
-    if (sandbox && typeof sandbox === 'object') {
-      if (!config.sandbox) config.sandbox = {};
-      if (typeof sandbox.apiKey === 'string' && sandbox.apiKey.trim()) {
-        config.sandbox.apiKey = sandbox.apiKey.trim();
-        config.apiKey = sandbox.apiKey.trim(); // sync fallback
-      }
-      if (sandbox.baseUrl && typeof sandbox.baseUrl === 'string') {
-        config.sandbox.baseUrl = sandbox.baseUrl.trim().replace(/\/+$/, '');
-      }
-      if (typeof sandbox.isEnabled === 'boolean') {
-        config.sandbox.isEnabled = sandbox.isEnabled;
-      }
-      if (sandbox.endpoints && typeof sandbox.endpoints === 'object') {
-        ['fetchTemplates', 'createTemplate', 'initiateAgreement', 'checkStatus'].forEach((k) => {
-          if (sandbox.endpoints[k]) {
-            if (!config.sandbox.endpoints) config.sandbox.endpoints = {};
-            if (!config.sandbox.endpoints[k]) config.sandbox.endpoints[k] = {};
-            if (sandbox.endpoints[k].method) {
-              config.sandbox.endpoints[k].method = sandbox.endpoints[k].method.toUpperCase();
-            }
-            if (typeof sandbox.endpoints[k].url === 'string') {
-              config.sandbox.endpoints[k].url = sandbox.endpoints[k].url.trim();
-            }
-          }
-        });
-      }
-    }
-
-    // Update Production settings
-    if (production && typeof production === 'object') {
-      if (!config.production) config.production = {};
-      if (typeof production.apiKey === 'string' && production.apiKey.trim()) {
-        config.production.apiKey = production.apiKey.trim();
-      }
-      if (production.baseUrl && typeof production.baseUrl === 'string') {
-        config.production.baseUrl = production.baseUrl.trim().replace(/\/+$/, '');
-      }
-      if (typeof production.isEnabled === 'boolean') {
-        config.production.isEnabled = production.isEnabled;
-      }
-      if (production.endpoints && typeof production.endpoints === 'object') {
-        ['fetchTemplates', 'createTemplate', 'initiateAgreement', 'checkStatus'].forEach((k) => {
-          if (production.endpoints[k]) {
-            if (!config.production.endpoints) config.production.endpoints = {};
-            if (!config.production.endpoints[k]) config.production.endpoints[k] = {};
-            if (production.endpoints[k].method) {
-              config.production.endpoints[k].method = production.endpoints[k].method.toUpperCase();
-            }
-            if (typeof production.endpoints[k].url === 'string') {
-              config.production.endpoints[k].url = production.endpoints[k].url.trim();
-            }
-          }
-        });
-      }
-    }
-
-    // Legacy fallback apiKey
-    if (typeof apiKey === 'string' && apiKey.trim()) {
-      config.apiKey = apiKey.trim();
-      const targetEnv = config.environment || 'sandbox';
-      if (!config[targetEnv]) config[targetEnv] = {};
-      config[targetEnv].apiKey = apiKey.trim();
-    }
-
-    await config.save();
-
-    res.json({
-      success: true,
-      message: 'E-Agreement API configuration saved successfully!',
-      data: formatConfigResponse(config),
-    });
-  } catch (err) {
-    res.status(500).json({ success: false, message: err.message });
-  }
-};
-
-// @desc    Test agreement gateway connection with active or custom endpoint
-// @route   POST /api/agreements/config/test
-// @access  Private (Admin, Super Admin)
-const testAgreementConnection = async (req, res) => {
-  try {
-    const companyId = req.companyId || req.user.company?._id || req.user.company;
-    const config = await AgreementConfig.findOne({ company: companyId });
-
-    const environment = req.body.environment || config?.environment || 'sandbox';
-    const envData = (config && config[environment]) || {};
-
-    const apiKey = req.body.apiKey ? req.body.apiKey.trim() : (envData.apiKey || config?.apiKey || '');
-    const baseUrl = (req.body.baseUrl || envData.baseUrl || config?.baseUrl || 'https://backend.chitraguptccrms.com/api/v1').replace(/\/+$/, '');
-
-    const endpointKey = req.body.endpointKey || 'fetchTemplates';
-    const method = (req.body.method || envData.endpoints?.[endpointKey]?.method || 'GET').toUpperCase();
-    let targetUrl = req.body.url || envData.endpoints?.[endpointKey]?.url || `${baseUrl}/${environment}/agreements/templates`;
-
-    if (endpointKey === 'checkStatus') {
-      targetUrl = targetUrl.replace(':agreement_id', 'test-probe-uuid').replace('{{agreement_id}}', 'test-probe-uuid');
-    }
-
-    if (!apiKey) {
-      return res.status(400).json({
-        success: false,
-        message: `No API key provided for ${environment} mode. Please enter a valid x-api-key.`,
-      });
-    }
-
-    const testHeaders = {
-      'x-api-key': apiKey,
-      'x-environment': environment,
-      'Content-Type': 'application/json',
-    };
-
-    const fetchOptions = {
-      method,
-      headers: testHeaders,
-    };
-
-    if (method !== 'GET' && method !== 'HEAD') {
-      if (endpointKey === 'createTemplate') {
-        fetchOptions.body = JSON.stringify({
-          template_id: 'TEST_PROBE_001',
-          name: 'Connectivity Probe Template',
-          body: '<p>Test probe body</p>',
-          variables: ['probe_var'],
-          document_requirements: ['PAN'],
-        });
-      } else if (endpointKey === 'initiateAgreement') {
-        fetchOptions.body = JSON.stringify({
-          template_id: 'AGR_LOAN_001',
-          title: 'Ping Test Agreement',
-          variable_data: { test: '123' },
-          parties: [{ name: 'Test Ping', email: 'test@example.com', role: 'Signer' }],
-        });
-      } else {
-        fetchOptions.body = JSON.stringify({ ping: true, timestamp: Date.now() });
-      }
-    }
-
-    try {
-      const response = await fetch(targetUrl, fetchOptions);
-      const data = await response.json().catch(() => ({}));
-
-      const isSuccess = response.ok || response.status === 200 || response.status === 201;
-
-      if (config) {
-        if (!config[environment]) config[environment] = {};
-        config[environment].lastTestedAt = new Date();
-        config[environment].lastTestStatus = isSuccess ? 'SUCCESS' : 'FAILED';
-        config[environment].lastTestMessage = data.message || `HTTP ${response.status}`;
-        config.lastTestedAt = new Date();
-        config.lastTestStatus = isSuccess ? 'SUCCESS' : 'FAILED';
-        config.lastTestMessage = data.message || `HTTP ${response.status}`;
-        await config.save();
-      }
-
-      return res.json({
-        success: isSuccess,
-        message: data.message || `Endpoint responded with HTTP ${response.status}`,
-        httpStatus: response.status,
-        method,
-        targetUrl,
-        mode: environment,
-        endpointTested: endpointKey,
-        responseData: data,
-      });
-    } catch (networkErr) {
-      if (config) {
-        if (!config[environment]) config[environment] = {};
-        config[environment].lastTestedAt = new Date();
-        config[environment].lastTestStatus = 'FAILED';
-        config[environment].lastTestMessage = networkErr.message;
-        await config.save();
-      }
-      return res.status(502).json({
-        success: false,
-        message: `Could not reach ${targetUrl}: ${networkErr.message}`,
-        targetUrl,
-        method,
-      });
-    }
-  } catch (err) {
-    res.status(500).json({ success: false, message: err.message });
-  }
-};
-
-// @desc    Get company signer users (Employees & Staff list for dropdown)
-// @route   GET /api/agreements/signers/users
-// @access  Private
-const getCompanySignerUsers = async (req, res) => {
-  try {
-    const companyId = req.companyId || req.user.company?._id || req.user.company;
-    const users = await User.find({
+    const notif = await Notification.create({
+      user: userId,
       company: companyId,
-      isActive: { $ne: false },
-    })
-      .select('name email phone role employeeId department avatar')
-      .sort({ name: 1 })
-      .lean();
+      title,
+      message,
+      type: 'system',
+      link,
+    });
+    sendRealTimeNotification(userId, notif);
+  } catch (err) {
+    console.warn('Notification error (Agreement):', err.message);
+  }
+};
+
+// Substitute simple employee placeholders in agreement HTML
+const renderAgreementHtmlContent = (rawHtml, employeeUser, companyDoc) => {
+  if (!rawHtml) return '';
+  let html = String(rawHtml);
+  const replacements = {
+    employee_name: employeeUser?.name || '',
+    employee_email: employeeUser?.email || '',
+    employee_id: employeeUser?.employeeId || '',
+    designation: employeeUser?.designation || employeeUser?.role || '',
+    department: employeeUser?.department || '',
+    company_name: companyDoc?.name || '',
+    date: new Date().toLocaleDateString('en-IN', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+    }),
+  };
+
+  Object.entries(replacements).forEach(([key, val]) => {
+    const regex = new RegExp(`\\{\\{\\s*${key}\\s*\\}\\}`, 'gi');
+    html = html.replace(regex, val);
+  });
+  return html;
+};
+
+// @desc    Get company employees list for Admin to select recipient
+// @route   GET /api/agreements/employees
+// @access  Private (Admin / Agreement Creators)
+const getAgreementEmployees = async (req, res) => {
+  try {
+    const companyId = getCompanyId(req);
+    const [users, company] = await Promise.all([
+      User.find({ company: companyId, isActive: { $ne: false } })
+        .select('name email phone role designation department employeeId avatar')
+        .sort({ name: 1 })
+        .lean(),
+      Company.findById(companyId).select('name letterhead').lean(),
+    ]);
 
     res.json({
       success: true,
       data: users,
+      companyLetterhead: company?.letterhead?.url || '',
+      companyName: company?.name || '',
     });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
 };
 
-// @desc    Get all agreement templates for company (Always syncs from configured Gateway API)
-// @route   GET /api/agreements/templates
-// @access  Private
-const getTemplates = async (req, res) => {
+// @desc    Upload custom company letterhead background image for agreements
+// @route   POST /api/agreements/upload-letterhead
+// @access  Private (Admin / Agreement Creators)
+const uploadAgreementLetterhead = async (req, res) => {
   try {
-    const companyId = req.companyId || req.user.company?._id || req.user.company;
-    const { sync } = req.query;
-
-    const config = await AgreementConfig.findOne({ company: companyId });
-    const activeEnv = getActiveEnvConfig(config);
-
-    let gatewayFetchResult = null;
-
-    // Always fetch active templates directly from configured Gateway fetchTemplates endpoint
-    if (activeEnv.apiKey) {
-      try {
-        const fetchMeta = activeEnv.endpoints.fetchTemplates;
-        const targetUrl = fetchMeta.url || `${activeEnv.baseUrl}/${activeEnv.env}/agreements/templates`;
-        const method = (fetchMeta.method || 'GET').toUpperCase();
-
-        const extRes = await fetch(targetUrl, {
-          method,
-          headers: {
-            'x-api-key': activeEnv.apiKey,
-            'x-environment': activeEnv.env,
-            'Content-Type': 'application/json',
-          },
-        });
-
-        if (extRes.ok) {
-          const extData = await extRes.json();
-          gatewayFetchResult = extData;
-
-          if (extData.success && Array.isArray(extData.data)) {
-            for (const item of extData.data) {
-              const existing = await AgreementTemplate.findOne({
-                company: companyId,
-                template_id: item.template_id,
-              });
-
-              const docReqs = (item.document_requirements || []).map((d) => ({
-                name: typeof d === 'string' ? d : d.name,
-                mandatory: true,
-              }));
-
-              if (existing) {
-                existing.name = item.name || existing.name;
-                existing.variables = Array.from(new Set([...(existing.variables || []), ...(item.variables || [])]));
-                if (docReqs.length > 0) existing.document_requirements = docReqs;
-                existing.externalSynced = true;
-                existing.mode = extData.mode || activeEnv.env;
-                await existing.save();
-              } else {
-                const vars = item.variables || [];
-                const sampleVarsList = vars.map((v) => `<strong>{{${v}}}</strong>`).join(', ');
-                const initialBody = `<p>This ${item.name} is entered between the undersigned parties.</p><p>Key Parameters: ${sampleVarsList}</p><p>1. Purpose: The parties mutually agree to the terms, conditions, representations and warranties outlined herein.</p><p>2. Obligations: Each party agrees to strictly comply with all statutory requirements and obligations.</p>`;
-
-                await AgreementTemplate.create({
-                  company: companyId,
-                  template_id: item.template_id,
-                  name: item.name,
-                  variables: item.variables || [],
-                  document_requirements: docReqs,
-                  body: initialBody,
-                  pages: [{ pageNumber: 1, content: initialBody }],
-                  mode: extData.mode || activeEnv.env,
-                  externalSynced: true,
-                  status: 'Active',
-                });
-              }
-            }
-          }
-        } else {
-          console.warn(`Gateway fetchTemplates returned HTTP ${extRes.status}`);
-        }
-      } catch (syncErr) {
-        console.warn('E-Agreement template gateway fetch warning:', syncErr.message);
-      }
+    if (!isAgreementAdmin(req.user)) {
+      return res.status(403).json({
+        success: false,
+        message: 'Only Admins can upload agreement letterheads.',
+      });
     }
 
-    const templates = await AgreementTemplate.find({ company: companyId })
-      .sort({ createdAt: -1 })
-      .lean();
-
-    res.json({
-      success: true,
-      mode: activeEnv.env,
-      gatewayEndpoint: activeEnv.endpoints.fetchTemplates.url,
-      data: templates,
-    });
-  } catch (err) {
-    res.status(500).json({ success: false, message: err.message });
-  }
-};
-
-// @desc    Get single template by ID
-// @route   GET /api/agreements/templates/:id
-// @access  Private
-const getTemplateById = async (req, res) => {
-  try {
-    const companyId = req.companyId || req.user.company?._id || req.user.company;
-    const template = await AgreementTemplate.findOne({
-      _id: req.params.id,
-      company: companyId,
-    });
-
-    if (!template) {
-      return res.status(404).json({ success: false, message: 'Template not found' });
-    }
-
-    res.json({ success: true, data: template });
-  } catch (err) {
-    res.status(500).json({ success: false, message: err.message });
-  }
-};
-
-// @desc    Create or Update Template (Multi-Page Designer)
-// @route   POST /api/agreements/templates
-// @access  Private (Admin, HR Manager)
-const createOrUpdateTemplate = async (req, res) => {
-  try {
-    const companyId = req.companyId || req.user.company?._id || req.user.company;
-    const {
-      template_id,
-      name,
-      price,
-      webUserPrice,
-      isActiveForWebUsers,
-      document_requirements,
-      pages,
-      body,
-      status,
-    } = req.body;
-
-    if (!template_id || !name) {
+    if (!req.file) {
       return res.status(400).json({
         success: false,
-        message: 'Template Unique ID and Template Name are required',
+        message: 'Please select a letterhead image file (PNG, JPG, WEBP).',
       });
     }
 
-    let combinedBody = body || '';
-    if (Array.isArray(pages) && pages.length > 0) {
-      combinedBody = pages.map((p) => p.content || '').join('\n<!-- PAGE_BREAK -->\n');
+    const fileUrl = `/uploads/${req.file.filename}`;
+
+    // Optionally save as company default letterhead if saveAsCompanyDefault is passed
+    if (req.body.saveAsCompanyDefault === 'true') {
+      const companyId = getCompanyId(req);
+      await Company.findByIdAndUpdate(companyId, {
+        'letterhead.url': fileUrl,
+      });
     }
-
-    const detectedVariables = extractVariables(combinedBody);
-
-    const formattedDocs = (document_requirements || []).map((doc) => {
-      if (typeof doc === 'string') {
-        return { name: doc, mandatory: true };
-      }
-      return {
-        name: doc.name || 'Document',
-        mandatory: doc.mandatory !== false,
-      };
-    });
-
-    const config = await AgreementConfig.findOne({ company: companyId });
-    const activeEnv = getActiveEnvConfig(config);
-
-    let externalSynced = false;
-    let gatewayResponse = null;
-
-    // Dispatch directly to configured Gateway createTemplate API
-    if (activeEnv.apiKey) {
-      const createMeta = activeEnv.endpoints.createTemplate;
-      const targetUrl = createMeta.url || `${activeEnv.baseUrl}/${activeEnv.env}/agreements/templates`;
-      const method = (createMeta.method || 'POST').toUpperCase();
-
-      const payload = {
-        template_id,
-        name,
-        body: combinedBody,
-        variables: detectedVariables,
-        document_requirements: formattedDocs.map((d) => d.name),
-      };
-
-      try {
-        const extRes = await fetch(targetUrl, {
-          method,
-          headers: {
-            'x-api-key': activeEnv.apiKey,
-            'x-environment': activeEnv.env,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify(payload),
-        });
-
-        const extData = await extRes.json().catch(() => ({}));
-        gatewayResponse = extData;
-
-        if (extRes.ok && extData.success !== false) {
-          externalSynced = true;
-        } else {
-          console.warn(`Gateway template creation (${targetUrl}) returned:`, extRes.status, extData);
-        }
-      } catch (extErr) {
-        console.warn('Gateway template sync warning:', extErr.message);
-        gatewayResponse = { error: extErr.message };
-      }
-    }
-
-    const templateData = {
-      company: companyId,
-      template_id,
-      name,
-      price: Number(price) || 0,
-      webUserPrice: Number(webUserPrice) || 0,
-      isActiveForWebUsers: Boolean(isActiveForWebUsers),
-      document_requirements: formattedDocs,
-      pages: Array.isArray(pages) && pages.length > 0 ? pages : [{ pageNumber: 1, content: combinedBody }],
-      body: combinedBody,
-      variables: detectedVariables,
-      status: status || 'Active',
-      mode: activeEnv.env,
-      externalSynced,
-      createdBy: req.user?._id || null,
-    };
-
-    const template = await AgreementTemplate.findOneAndUpdate(
-      { company: companyId, template_id },
-      templateData,
-      { upsert: true, new: true, setDefaultsOnInsert: true }
-    );
 
     res.json({
       success: true,
-      message: externalSynced
-        ? `Agreement template saved and published to Gateway API (${activeEnv.endpoints.createTemplate.url})`
-        : 'Agreement template saved locally (Gateway sync warning)',
-      data: template,
-      gatewayResponse,
+      message: 'Letterhead background uploaded successfully!',
+      url: fileUrl,
     });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
 };
 
-// @desc    Delete template
-// @route   DELETE /api/agreements/templates/:id
-// @access  Private (Admin, Super Admin)
-const deleteTemplate = async (req, res) => {
-  try {
-    const companyId = req.companyId || req.user.company?._id || req.user.company;
-    const template = await AgreementTemplate.findOneAndDelete({
-      _id: req.params.id,
-      company: companyId,
-    });
-
-    if (!template) {
-      return res.status(404).json({ success: false, message: 'Template not found' });
-    }
-
-    res.json({ success: true, message: 'Template deleted successfully' });
-  } catch (err) {
-    res.status(500).json({ success: false, message: err.message });
-  }
-};
-
-// @desc    Initiate/Generate an agreement (Supports linking to a particular User)
-// @route   POST /api/agreements/initiate
-// @access  Private
-const initiateAgreement = async (req, res) => {
-  try {
-    const companyId = req.companyId || req.user.company?._id || req.user.company;
-    const { template_id, title, variable_data, parties, addEStamp, userId, user } = req.body;
-
-    if (!template_id) {
-      return res.status(400).json({ success: false, message: 'Template ID is required' });
-    }
-
-    // Find template
-    const template = await AgreementTemplate.findOne({
-      company: companyId,
-      template_id: template_id,
-    });
-
-    const parsedVariableData = variable_data && typeof variable_data === 'object' ? variable_data : {};
-    const parsedParties = Array.isArray(parties) && parties.length > 0
-      ? parties
-      : [
-          {
-            name: req.body.signer_name || 'Client Representative',
-            email: req.body.signer_email || req.user.email,
-            phone: req.body.signer_phone || '',
-            role: req.body.signer_role || 'Signer',
-          },
-        ];
-
-    const signerName = parsedParties[0]?.name || req.body.signer_name || 'Borrower / Signer';
-    const computedTitle = title || `${template?.name || template_id} - ${signerName}`;
-
-    // Target User association
-    let targetUserId = userId || user || null;
-    if (!targetUserId && parsedParties[0]?.email) {
-      const matchedUser = await User.findOne({
-        company: companyId,
-        email: parsedParties[0].email.toLowerCase().trim(),
-      }).select('_id');
-      if (matchedUser) {
-        targetUserId = matchedUser._id;
-      }
-    }
-
-    const config = await AgreementConfig.findOne({ company: companyId });
-    const activeEnv = getActiveEnvConfig(config);
-
-    if (!activeEnv.apiKey) {
-      return res.status(400).json({
-        success: false,
-        message: 'No Gateway API key configured in E-Agreement Gateway API Settings. Please configure x-api-key.',
-      });
-    }
-
-    const initMeta = activeEnv.endpoints.initiateAgreement;
-    const targetUrl = initMeta.url || `${activeEnv.baseUrl}/${activeEnv.env}/agreements/initiate`;
-    const method = (initMeta.method || 'POST').toUpperCase();
-
-    const gatewayPayload = {
-      template_id,
-      title: computedTitle,
-      variable_data: parsedVariableData,
-      parties: parsedParties,
-    };
-
-    let gatewayResult = null;
-    let extStatus = 200;
-    let extErrorMsg = '';
-
-    try {
-      const extRes = await fetch(targetUrl, {
-        method,
-        headers: {
-          'x-api-key': activeEnv.apiKey,
-          'x-environment': activeEnv.env,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(gatewayPayload),
-      });
-
-      extStatus = extRes.status;
-      const extData = await extRes.json().catch(() => ({}));
-
-      if (extRes.ok && (extData.data || extData.success !== false)) {
-        gatewayResult = extData.data || extData;
-      } else {
-        extErrorMsg = extData.message || `Gateway returned HTTP ${extRes.status}`;
-      }
-    } catch (extErr) {
-      extStatus = 502;
-      extErrorMsg = `Could not reach Gateway API at ${targetUrl}: ${extErr.message}`;
-    }
-
-    // Every agreement request MUST genuinely dispatch to Gateway API setup in Settings.
-    // Never generate a local mock agreement when the gateway fails or is unreachable!
-    if (!gatewayResult) {
-      return res.status(extStatus >= 400 && extStatus < 600 ? extStatus : 400).json({
-        success: false,
-        message: extErrorMsg || `Failed to initiate agreement on Gateway API (${targetUrl}). Please check Gateway Settings.`,
-        targetUrl,
-        mode: activeEnv.env,
-      });
-    }
-
-    // Render variables across all pages to preserve complete template design
-    let rawPages = Array.isArray(template?.pages) && template.pages.length > 0
-      ? template.pages
-      : (template?.body
-          ? template.body.split(/<!--\s*PAGE_BREAK\s*-->/i).map((c, i) => ({ pageNumber: i + 1, content: c }))
-          : [{ pageNumber: 1, content: '<p>Agreement Document</p>' }]);
-
-    const renderedPages = rawPages.map((pg, idx) => {
-      let pageHtml = pg.content || '';
-      Object.entries(parsedVariableData).forEach(([k, v]) => {
-        const reg = new RegExp(`\\{\\{\\s*${k}\\s*\\}\\}`, 'gi');
-        pageHtml = pageHtml.replace(reg, `<strong>${v}</strong>`);
-      });
-      return {
-        pageNumber: pg.pageNumber || idx + 1,
-        content: pageHtml,
-      };
-    });
-
-    const fullRenderedBody = renderedPages.map((p) => p.content).join('\n<!-- PAGE_BREAK -->\n');
-
-    const agreementId = gatewayResult?.agreement_id || crypto.randomUUID();
-    const docUrl = `/api/agreements/${agreementId}/document`;
-
-    const newAgreement = await Agreement.create({
-      company: companyId,
-      template: template?._id || null,
-      template_id: template_id,
-      title: computedTitle,
-      agreement_id: agreementId,
-      signer_name: signerName,
-      variable_data: parsedVariableData,
-      parties: parsedParties,
-      addEStamp: Boolean(addEStamp),
-      amount: template?.price || 0,
-      status: gatewayResult?.status || 'Signed',
-      document_url: docUrl,
-      external_document_url: gatewayResult?.document_url || '',
-      pages: renderedPages,
-      content_preview: fullRenderedBody,
-      environment: activeEnv.env,
-      signing_details: {
-        verification_method: gatewayResult?.signing_details?.verification_method || 'Aadhaar eSign (Simulated Sandbox)',
-        signed_at: gatewayResult?.signing_details?.signed_at || new Date(),
-        signer_ip: gatewayResult?.signing_details?.signer_ip || req.ip || '223.185.40.148',
-        certificate_validity: gatewayResult?.signing_details?.certificate_validity || `Valid (${activeEnv.env === 'production' ? 'Production Legal eSign' : 'Sandbox Simulation'})`,
-      },
-      user: targetUserId,
-      initiatedBy: req.user?._id || null,
-    });
-
-    const populatedAgreement = await Agreement.findById(newAgreement._id)
-      .populate('user', 'name email phone employeeId avatar role')
-      .populate('initiatedBy', 'name email')
-      .populate('template', 'name price');
-
-    res.json({
-      success: true,
-      mode: activeEnv.env,
-      message: `e-Agreement generated successfully (${activeEnv.env === 'production' ? 'Production Mode' : 'Sandbox Testing'})`,
-      data: populatedAgreement,
-    });
-  } catch (err) {
-    res.status(500).json({ success: false, message: err.message });
-  }
-};
-
-// @desc    Get all generated agreements (Supports filtering by specific User)
+// @desc    Get all agreements (Admin sees all company agreements; Employee sees ONLY agreements sent to them)
 // @route   GET /api/agreements
 // @access  Private
 const getAgreements = async (req, res) => {
   try {
-    const companyId = req.companyId || req.user.company?._id || req.user.company;
-    const { status, template_id, search, userId } = req.query;
+    const companyId = getCompanyId(req);
+    const { status, employeeId, search, scope } = req.query;
+    const adminAccess = isAgreementAdmin(req.user);
 
     const query = { company: companyId };
 
-    // Filter by specific user if requested
-    if (userId && userId !== 'all') {
-      query.$or = [
-        { user: userId },
-        { initiatedBy: userId },
-      ];
-    }
-
-    // Role scoping: If standard employee (User role), only view their own agreements
-    const userRole = (req.user?.role || '').toLowerCase();
-    const isSpecialist = ['admin', 'super admin', 'cto', 'hr manager', 'hr', 'accountant'].includes(userRole);
-    if (!isSpecialist && !userId) {
-      query.$or = [
-        { user: req.user._id },
-        { initiatedBy: req.user._id },
-      ];
-    }
-
-    if (status && status !== 'all') {
-      query.status = status;
-    }
-    if (template_id && template_id !== 'all') {
-      query.template_id = template_id;
-    }
-    if (search) {
-      const searchRegex = { $regex: search, $options: 'i' };
-      const searchCond = [
-        { title: searchRegex },
-        { signer_name: searchRegex },
-        { agreement_id: searchRegex },
-        { template_id: searchRegex },
-      ];
-      if (query.$or) {
-        query.$and = [
-          { $or: query.$or },
-          { $or: searchCond },
-        ];
-        delete query.$or;
-      } else {
-        query.$or = searchCond;
+    if (!adminAccess || scope === 'mine') {
+      query.employee = req.user._id;
+      query.status = { $ne: 'Draft' };
+    } else {
+      if (employeeId && employeeId !== 'all') {
+        query.employee = employeeId;
       }
     }
 
+    if (status && status !== 'all') {
+      if (!adminAccess || scope === 'mine') {
+        if (status !== 'Draft') {
+          query.status = status;
+        }
+      } else {
+        query.status = status;
+      }
+    }
+
+    if (search && search.trim()) {
+      const reg = { $regex: search.trim(), $options: 'i' };
+      query.$or = [
+        { title: reg },
+        { agreementCode: reg },
+        { employeeName: reg },
+        { employeeEmail: reg },
+      ];
+    }
+
     const agreements = await Agreement.find(query)
-      .populate('template', 'name price')
-      .populate('user', 'name email phone employeeId avatar role')
-      .populate('initiatedBy', 'name email')
-      .sort({ createdAt: -1 })
+      .populate('employee', 'name email role designation department employeeId avatar')
+      .populate('createdBy', 'name email role')
+      .sort({ updatedAt: -1, createdAt: -1 })
+      .lean();
+
+    res.json({
+      success: true,
+      isAdmin: adminAccess,
+      data: agreements,
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+// @desc    Get agreements assigned to the logged-in employee
+// @route   GET /api/agreements/my
+// @access  Private
+const getMyAgreements = async (req, res) => {
+  try {
+    const companyId = getCompanyId(req);
+    const agreements = await Agreement.find({
+      company: companyId,
+      employee: req.user._id,
+      status: { $ne: 'Draft' },
+    })
+      .populate('createdBy', 'name email role')
+      .populate('employee', 'name email role designation department employeeId')
+      .sort({ updatedAt: -1, createdAt: -1 })
       .lean();
 
     res.json({
@@ -921,22 +202,28 @@ const getAgreements = async (req, res) => {
   }
 };
 
-// @desc    Get agreement by ID
+// @desc    Get single agreement by ID
 // @route   GET /api/agreements/:id
 // @access  Private
 const getAgreementById = async (req, res) => {
   try {
-    const companyId = req.companyId || req.user.company?._id || req.user.company;
+    const companyId = getCompanyId(req);
     const agreement = await Agreement.findOne({
       _id: req.params.id,
       company: companyId,
     })
-      .populate('template', 'name price variables document_requirements')
-      .populate('user', 'name email phone employeeId avatar role')
-      .populate('initiatedBy', 'name email');
+      .populate('employee', 'name email role designation department employeeId avatar')
+      .populate('createdBy', 'name email role');
 
     if (!agreement) {
       return res.status(404).json({ success: false, message: 'Agreement not found' });
+    }
+
+    const adminAccess = isAgreementAdmin(req.user);
+    const isTargetEmployee = String(agreement.employee?._id || agreement.employee) === String(req.user._id);
+
+    if (!adminAccess && (!isTargetEmployee || agreement.status === 'Draft')) {
+      return res.status(403).json({ success: false, message: 'Access denied to this agreement.' });
     }
 
     res.json({ success: true, data: agreement });
@@ -945,91 +232,140 @@ const getAgreementById = async (req, res) => {
   }
 };
 
-// @desc    Check & sync live status of an agreement from gateway
-// @route   GET /api/agreements/:agreement_id/status
-// @access  Private
-const checkAgreementStatus = async (req, res) => {
+// @desc    Create a new agreement (Admin sets letterhead, content, 2 signature coordinates, signs & sends)
+// @route   POST /api/agreements
+// @access  Private (Admin / Agreement Creators only)
+const createAgreement = async (req, res) => {
   try {
-    const companyId = req.companyId || req.user.company?._id || req.user.company;
-    const { agreement_id } = req.params;
+    if (!isAgreementAdmin(req.user)) {
+      return res.status(403).json({
+        success: false,
+        message: 'Access Denied: Employees cannot create or edit agreements.',
+      });
+    }
 
-    const agreement = await Agreement.findOne({
-      agreement_id: agreement_id,
+    const companyId = getCompanyId(req);
+    const {
+      title,
+      content,
+      employeeId,
+      letterheadUrl = '',
+      letterheadOpacity = 1,
+      contentPaddingTop = 130,
+      contentPaddingBottom = 80,
+      contentPaddingX = 48,
+      adminSignatureCoord,
+      employeeSignatureCoord,
+      adminSignatureData = '',
+      action = 'draft', // 'draft' or 'send'
+    } = req.body;
+
+    if (!title || !title.trim()) {
+      return res.status(400).json({ success: false, message: 'Agreement title is required' });
+    }
+
+    if (!employeeId) {
+      return res.status(400).json({ success: false, message: 'Please select an employee for this agreement' });
+    }
+
+    const [targetEmployee, companyDoc] = await Promise.all([
+      User.findOne({ _id: employeeId, company: companyId }).select('name email role designation department employeeId'),
+      Company.findById(companyId).select('name letterhead'),
+    ]);
+
+    if (!targetEmployee) {
+      return res.status(404).json({ success: false, message: 'Selected employee not found in company' });
+    }
+
+    if (action === 'send' && (!adminSignatureData || !adminSignatureData.trim())) {
+      return res.status(400).json({
+        success: false,
+        message: 'Admin signature is required before sending the agreement to the employee.',
+      });
+    }
+
+    const count = await Agreement.countDocuments({ company: companyId });
+    const year = new Date().getFullYear();
+    const randomCode = Math.floor(100 + Math.random() * 900);
+    const agreementCode = `AGR-${year}-${String(count + 1).padStart(4, '0')}-${randomCode}`;
+
+    const renderedContent = renderAgreementHtmlContent(content, targetEmployee, companyDoc);
+
+    const hasAdminSigned = Boolean(adminSignatureData && adminSignatureData.trim());
+    const finalStatus = action === 'send' ? 'Pending Employee Sign' : 'Draft';
+
+    const newAgreement = await Agreement.create({
       company: companyId,
+      agreementCode,
+      title: title.trim(),
+      content: renderedContent,
+      letterheadUrl: letterheadUrl || '',
+      letterheadOpacity: Number(letterheadOpacity) || 1,
+      contentPaddingTop: Number(contentPaddingTop) || 130,
+      contentPaddingBottom: Number(contentPaddingBottom) || 80,
+      contentPaddingX: Number(contentPaddingX) || 48,
+      adminSignatureCoord: adminSignatureCoord || {
+        x: 8,
+        y: 78,
+        width: 32,
+        height: 13,
+        label: 'Admin / Authorized Signatory',
+      },
+      employeeSignatureCoord: employeeSignatureCoord || {
+        x: 60,
+        y: 78,
+        width: 32,
+        height: 13,
+        label: targetEmployee.name || 'Employee Signature',
+      },
+      adminSignature: hasAdminSigned
+        ? {
+            signedBy: req.user._id,
+            signerName: req.user.name,
+            signatureData: adminSignatureData,
+            signedAt: new Date(),
+            ipAddress: req.ip || '',
+            isLocked: action === 'send',
+          }
+        : {},
+      employeeSignature: {},
+      employee: targetEmployee._id,
+      employeeName: targetEmployee.name,
+      employeeEmail: targetEmployee.email,
+      createdBy: req.user._id,
+      createdByName: req.user.name,
+      status: finalStatus,
+      sentAt: action === 'send' ? new Date() : null,
     });
 
-    if (!agreement) {
-      return res.status(404).json({ success: false, message: 'Agreement not found' });
+    if (action === 'send') {
+      await notifyUser({
+        userId: targetEmployee._id,
+        companyId,
+        title: `New Agreement for Signature: ${newAgreement.title}`,
+        message: `${req.user.name} has signed and sent "${newAgreement.title}" (${agreementCode}) for your review and one-time signature.`,
+        link: '/my-agreements',
+      });
     }
 
-    const config = await AgreementConfig.findOne({ company: companyId });
-    const activeEnv = getActiveEnvConfig(config);
+    logAudit({
+      req,
+      action: action === 'send' ? 'AGREEMENT_SENT' : 'AGREEMENT_CREATED',
+      category: 'HR',
+      status: 'SUCCESS',
+      details: { agreementCode, employee: targetEmployee.name, status: finalStatus },
+    });
 
-    if (activeEnv.apiKey) {
-      const statusMeta = activeEnv.endpoints.checkStatus;
-      const targetUrl = (statusMeta.url || `${activeEnv.baseUrl}/${activeEnv.env}/agreements/:agreement_id/status`)
-        .replace(':agreement_id', agreement_id)
-        .replace('{{agreement_id}}', agreement_id);
-      const method = (statusMeta.method || 'GET').toUpperCase();
+    const populated = await Agreement.findById(newAgreement._id)
+      .populate('employee', 'name email role designation department employeeId avatar')
+      .populate('createdBy', 'name email role');
 
-      try {
-        const extRes = await fetch(targetUrl, {
-          method,
-          headers: {
-            'x-api-key': activeEnv.apiKey,
-            'x-environment': activeEnv.env,
-            'Content-Type': 'application/json',
-          },
-        });
-        const extData = await extRes.json().catch(() => ({}));
-
-        if (extRes.ok && extData.data) {
-          agreement.status = extData.data.status || agreement.status;
-          if (extData.data.document_url) {
-            agreement.external_document_url = extData.data.document_url;
-          }
-          if (extData.data.signing_details) {
-            agreement.signing_details = extData.data.signing_details;
-          }
-          await agreement.save();
-
-          const populated = await Agreement.findById(agreement._id)
-            .populate('user', 'name email phone employeeId avatar role')
-            .populate('initiatedBy', 'name email')
-            .populate('template', 'name price');
-
-          return res.json({
-            success: true,
-            mode: activeEnv.env,
-            message: 'Status synced successfully from Gateway API',
-            targetUrl,
-            data: populated,
-          });
-        } else {
-          return res.status(extRes.status || 400).json({
-            success: false,
-            message: extData.message || `Gateway status check failed (${targetUrl})`,
-            targetUrl,
-          });
-        }
-      } catch (extErr) {
-        return res.status(502).json({
-          success: false,
-          message: `Could not connect to Gateway Status API (${targetUrl}): ${extErr.message}`,
-          targetUrl,
-        });
-      }
-    }
-
-    const populated = await Agreement.findById(agreement._id)
-      .populate('user', 'name email phone employeeId avatar role')
-      .populate('initiatedBy', 'name email')
-      .populate('template', 'name price');
-
-    // Return current DB status
-    res.json({
+    res.status(201).json({
       success: true,
-      mode: activeEnv.env,
+      message:
+        action === 'send'
+          ? `Agreement signed by Admin and sent to ${targetEmployee.name}!`
+          : 'Agreement saved as draft.',
       data: populated,
     });
   } catch (err) {
@@ -1037,516 +373,529 @@ const checkAgreementStatus = async (req, res) => {
   }
 };
 
-// @desc    Get dashboard metrics & summary
-// @route   GET /api/agreements/stats
-// @access  Private
-const getAgreementStats = async (req, res) => {
+// @desc    Update agreement (Admin ONLY; blocked if already signed by employee)
+// @route   PUT /api/agreements/:id
+// @access  Private (Admin / Agreement Creators only)
+const updateAgreement = async (req, res) => {
   try {
-    const companyId = req.companyId || req.user.company?._id || req.user.company;
+    if (!isAgreementAdmin(req.user)) {
+      return res.status(403).json({
+        success: false,
+        message: 'Access Denied: Employees cannot edit agreements. You may raise an objection instead.',
+      });
+    }
 
-    const [totalAgreements, signedAgreements, pendingAgreements, totalTemplates] = await Promise.all([
-      Agreement.countDocuments({ company: companyId }),
-      Agreement.countDocuments({ company: companyId, status: 'Signed' }),
-      Agreement.countDocuments({ company: companyId, status: { $in: ['Initiated', 'Pending Sign', 'Draft'] } }),
-      AgreementTemplate.countDocuments({ company: companyId, status: 'Active' }),
-    ]);
+    const companyId = getCompanyId(req);
+    const agreement = await Agreement.findOne({ _id: req.params.id, company: companyId });
 
-    const recentAgreements = await Agreement.find({ company: companyId })
-      .populate('user', 'name email phone employeeId avatar role')
-      .sort({ createdAt: -1 })
-      .limit(5)
-      .lean();
+    if (!agreement) {
+      return res.status(404).json({ success: false, message: 'Agreement not found' });
+    }
+
+    if (agreement.status === 'Signed' || agreement.employeeSignature?.isLocked) {
+      return res.status(400).json({
+        success: false,
+        message: 'Agreement has already been signed by the employee and is permanently locked.',
+      });
+    }
+
+    const {
+      title,
+      content,
+      employeeId,
+      letterheadUrl,
+      letterheadOpacity,
+      contentPaddingTop,
+      contentPaddingBottom,
+      contentPaddingX,
+      adminSignatureCoord,
+      employeeSignatureCoord,
+      adminSignatureData,
+      adminReply,
+      action = 'save', // 'save' or 'send'
+    } = req.body;
+
+    let targetEmployee = null;
+    if (employeeId && String(employeeId) !== String(agreement.employee)) {
+      targetEmployee = await User.findOne({ _id: employeeId, company: companyId }).select(
+        'name email role designation department employeeId'
+      );
+      if (!targetEmployee) {
+        return res.status(404).json({ success: false, message: 'Selected employee not found' });
+      }
+      agreement.employee = targetEmployee._id;
+      agreement.employeeName = targetEmployee.name;
+      agreement.employeeEmail = targetEmployee.email;
+    } else {
+      targetEmployee = await User.findById(agreement.employee).select(
+        'name email role designation department employeeId'
+      );
+    }
+
+    const companyDoc = await Company.findById(companyId).select('name');
+
+    if (title !== undefined) agreement.title = title.trim();
+    if (content !== undefined) {
+      agreement.content = renderAgreementHtmlContent(content, targetEmployee, companyDoc);
+    }
+    if (letterheadUrl !== undefined) agreement.letterheadUrl = letterheadUrl;
+    if (letterheadOpacity !== undefined) agreement.letterheadOpacity = Number(letterheadOpacity) || 1;
+    if (contentPaddingTop !== undefined) agreement.contentPaddingTop = Number(contentPaddingTop) || 130;
+    if (contentPaddingBottom !== undefined) agreement.contentPaddingBottom = Number(contentPaddingBottom) || 80;
+    if (contentPaddingX !== undefined) agreement.contentPaddingX = Number(contentPaddingX) || 48;
+    if (adminSignatureCoord) agreement.adminSignatureCoord = adminSignatureCoord;
+    if (employeeSignatureCoord) agreement.employeeSignatureCoord = employeeSignatureCoord;
+
+    if (adminSignatureData !== undefined) {
+      if (adminSignatureData && adminSignatureData.trim()) {
+        agreement.adminSignature = {
+          signedBy: req.user._id,
+          signerName: req.user.name,
+          signatureData: adminSignatureData,
+          signedAt: new Date(),
+          ipAddress: req.ip || '',
+          isLocked: action === 'send',
+        };
+      } else {
+        agreement.adminSignature = {};
+      }
+    }
+
+    // Resolve open objections if Admin is updating / replying
+    if (agreement.objections && agreement.objections.length > 0 && (action === 'send' || adminReply)) {
+      agreement.objections.forEach((obj) => {
+        if (obj.status === 'Open') {
+          obj.status = 'Resolved';
+          if (adminReply) obj.adminReply = adminReply.trim();
+          obj.resolvedAt = new Date();
+        }
+      });
+    }
+
+    if (action === 'send') {
+      if (!agreement.adminSignature?.signatureData) {
+        return res.status(400).json({
+          success: false,
+          message: 'Admin signature is required before sending the agreement to the employee.',
+        });
+      }
+      agreement.status = 'Pending Employee Sign';
+      agreement.sentAt = new Date();
+      agreement.adminSignature.isLocked = true;
+    }
+
+    await agreement.save();
+
+    if (action === 'send') {
+      await notifyUser({
+        userId: agreement.employee,
+        companyId,
+        title: `Agreement Ready for Signature: ${agreement.title}`,
+        message: adminReply
+          ? `${req.user.name} resolved your objection and re-sent "${agreement.title}" for your one-time signature.`
+          : `${req.user.name} has signed and sent "${agreement.title}" (${agreement.agreementCode}) for your signature.`,
+        link: '/my-agreements',
+      });
+    }
+
+    const populated = await Agreement.findById(agreement._id)
+      .populate('employee', 'name email role designation department employeeId avatar')
+      .populate('createdBy', 'name email role');
 
     res.json({
       success: true,
-      data: {
-        totalAgreements,
-        signedAgreements,
-        pendingAgreements,
-        totalTemplates,
-        recentAgreements,
-      },
+      message:
+        action === 'send'
+          ? `Agreement updated, signed, and sent to ${agreement.employeeName}!`
+          : 'Agreement updated successfully.',
+      data: populated,
     });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
 };
 
-// @desc    Render or download agreement as official printable HTML / PDF
-// @route   GET /api/agreements/:agreement_id/view
-// @access  Public / Authenticated
-const renderAgreementDocument = async (req, res) => {
+// @desc    Delete agreement (Admin ONLY; signed agreements cannot be deleted)
+// @route   DELETE /api/agreements/:id
+// @access  Private (Admin / Agreement Creators only)
+const deleteAgreement = async (req, res) => {
   try {
-    const { agreement_id } = req.params;
-    const shouldPrint = req.query.print === 'true' || req.query.download === 'true';
+    if (!isAgreementAdmin(req.user)) {
+      return res.status(403).json({ success: false, message: 'Only Admins can delete agreements.' });
+    }
 
-    // Find agreement by agreement_id or _id
-    const agreement = await Agreement.findOne({
-      $or: [
-        { agreement_id: agreement_id },
-        { _id: agreement_id.match(/^[0-9a-fA-F]{24}$/) ? agreement_id : null },
-      ],
-    })
-      .populate('company', 'name email phone address website logo')
-      .populate('user', 'name email phone role employeeId')
-      .populate('template', 'name pages body price');
+    const companyId = getCompanyId(req);
+    const agreement = await Agreement.findOne({ _id: req.params.id, company: companyId });
 
     if (!agreement) {
-      return res.status(404).send(`
-        <!DOCTYPE html>
-        <html>
-        <head><title>Agreement Not Found</title></head>
-        <body style="font-family: sans-serif; text-align: center; padding: 50px;">
-          <h2>Agreement Document Not Found</h2>
-          <p>The requested agreement with ID <code>${agreement_id}</code> could not be located.</p>
-        </body>
-        </html>
-      `);
+      return res.status(404).json({ success: false, message: 'Agreement not found' });
     }
 
-    const companyName = agreement.company?.name || 'Enterprise Corporation Ltd.';
-    const signerName = agreement.signer_name || agreement.user?.name || 'Authorized Signer';
-    const signerEmail = agreement.user?.email || agreement.parties?.[0]?.email || 'signer@example.com';
-    const signerPhone = agreement.user?.phone || agreement.parties?.[0]?.phone || '';
-    const signerRole = agreement.parties?.[0]?.role || 'Borrower / Signer';
-    const signedDate = agreement.signing_details?.signed_at
-      ? new Date(agreement.signing_details.signed_at).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })
-      : new Date(agreement.createdAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' });
-    const ipAddress = agreement.signing_details?.signer_ip || '223.185.40.148';
-    const verificationMethod = agreement.signing_details?.verification_method || 'Aadhaar eSign (Simulated Sandbox)';
-    const certificateValidity = agreement.signing_details?.certificate_validity || 'Valid (Simulated Sandbox)';
-    const certNumber = 'IN-DL' + (agreement.agreement_id.replace(/[^a-zA-Z0-9]/g, '').slice(0, 14).toUpperCase());
-
-    // Prepare multi-page content
-    let pagesList = [];
-    if (Array.isArray(agreement.pages) && agreement.pages.length > 0) {
-      pagesList = agreement.pages.map((p, idx) => ({
-        pageNumber: p.pageNumber || idx + 1,
-        content: p.content || '',
-      }));
-    } else {
-      const rawBody = agreement.content_preview || agreement.template?.body || '<p>Agreement Document</p>';
-      const parts = rawBody.split(/<!--\s*PAGE_BREAK\s*-->/i);
-      pagesList = parts.map((part, idx) => ({
-        pageNumber: idx + 1,
-        content: part,
-      }));
-    }
-
-    const vMap = agreement.variable_data && typeof agreement.variable_data === 'object'
-      ? (agreement.variable_data instanceof Map ? Object.fromEntries(agreement.variable_data) : agreement.variable_data)
-      : {};
-
-    pagesList = pagesList.map((pg) => {
-      let pageHtml = pg.content;
-      Object.entries(vMap).forEach(([k, v]) => {
-        const reg = new RegExp(`\\{\\{\\s*${k}\\s*\\}\\}`, 'gi');
-        pageHtml = pageHtml.replace(reg, `<strong>${v}</strong>`);
+    if (agreement.status === 'Signed' || agreement.employeeSignature?.isLocked) {
+      return res.status(400).json({
+        success: false,
+        message: 'Permanently signed agreements cannot be deleted.',
       });
-      return {
-        pageNumber: pg.pageNumber,
-        content: pageHtml,
-      };
+    }
+
+    await Agreement.deleteOne({ _id: agreement._id });
+
+    res.json({ success: true, message: 'Agreement deleted successfully.' });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+// @desc    Employee signs agreement ONCE (Strict one-time lock; cannot edit or re-sign)
+// @route   POST /api/agreements/:id/sign
+// @access  Private (Target Employee ONLY)
+const signAgreementByEmployee = async (req, res) => {
+  try {
+    const companyId = getCompanyId(req);
+    const { signatureData } = req.body;
+
+    const agreement = await Agreement.findOne({ _id: req.params.id, company: companyId });
+    if (!agreement) {
+      return res.status(404).json({ success: false, message: 'Agreement not found' });
+    }
+
+    if (String(agreement.employee) !== String(req.user._id)) {
+      return res.status(403).json({
+        success: false,
+        message: 'Only the assigned employee can sign this agreement.',
+      });
+    }
+
+    if (agreement.status === 'Draft') {
+      return res.status(400).json({
+        success: false,
+        message: 'This agreement is still a draft and has not been sent by Admin yet.',
+      });
+    }
+
+    // Strict One-Time Signing Enforcement
+    if (
+      agreement.status === 'Signed' ||
+      agreement.employeeSignature?.isLocked ||
+      agreement.employeeSignature?.signedAt
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: 'You have already signed this agreement. One-time signature is permanently locked.',
+      });
+    }
+
+    if (!agreement.adminSignature?.signatureData) {
+      return res.status(400).json({
+        success: false,
+        message: 'Admin signature is missing on this agreement.',
+      });
+    }
+
+    if (!signatureData || !String(signatureData).trim()) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please draw or provide your signature before submitting.',
+      });
+    }
+
+    agreement.employeeSignature = {
+      signedBy: req.user._id,
+      signerName: req.user.name,
+      signatureData: String(signatureData),
+      signedAt: new Date(),
+      ipAddress: req.ip || '',
+      isLocked: true,
+    };
+    agreement.status = 'Signed';
+
+    // Close any open objections upon signing
+    if (agreement.objections && agreement.objections.length > 0) {
+      agreement.objections.forEach((obj) => {
+        if (obj.status === 'Open') {
+          obj.status = 'Resolved';
+          obj.resolvedAt = new Date();
+        }
+      });
+    }
+
+    await agreement.save();
+
+    if (agreement.createdBy) {
+      await notifyUser({
+        userId: agreement.createdBy,
+        companyId,
+        title: `Agreement Signed: ${agreement.title}`,
+        message: `${req.user.name} has completed their one-time signature on "${agreement.title}" (${agreement.agreementCode}).`,
+        link: '/admin/e-agreements',
+      });
+    }
+
+    logAudit({
+      req,
+      action: 'AGREEMENT_SIGNED_BY_EMPLOYEE',
+      category: 'HR',
+      status: 'SUCCESS',
+      details: { agreementCode: agreement.agreementCode, signer: req.user.name },
     });
 
-    const totalPages = pagesList.length || 1;
+    const populated = await Agreement.findById(agreement._id)
+      .populate('employee', 'name email role designation department employeeId avatar')
+      .populate('createdBy', 'name email role');
 
-    // Generate individual page sheets
-    const pageSheetsHtml = pagesList.map((pg, idx) => {
-      const isFirstPage = idx === 0;
-      const isLastPage = idx === pagesList.length - 1;
+    res.json({
+      success: true,
+      message: 'Agreement signed successfully! Your one-time signature is now permanently locked.',
+      data: populated,
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+};
 
-      const headerContent = isFirstPage
-        ? `
-        <!-- E-STAMP CERTIFICATE HEADER -->
-        <div class="stamp-certificate">
-          <div class="stamp-header">
-            <h2>Government of National Capital Territory of Delhi</h2>
-            <h3>e-Stamp Certificate of Agreement</h3>
-          </div>
-          <div class="stamp-grid">
-            <div class="row">
-              <span class="label">Certificate No.</span>
-              <span class="val">${certNumber}</span>
-            </div>
-            <div class="row">
-              <span class="label">Certificate Issued Date</span>
-              <span class="val">${signedDate.split(',')[0]}</span>
-            </div>
-            <div class="row">
-              <span class="label">First Party</span>
-              <span class="val">${companyName}</span>
-            </div>
-            <div class="row">
-              <span class="label">Second Party</span>
-              <span class="val">${signerName}</span>
-            </div>
-            <div class="row">
-              <span class="label">Stamp Duty Paid By</span>
-              <span class="val">${signerName}</span>
-            </div>
-            <div class="row">
-              <span class="label">Stamp Duty Amount</span>
-              <span class="val">₹ 100.00 (One Hundred Only)</span>
-            </div>
-            <div class="row">
-              <span class="label">Description of Document</span>
-              <span class="val">Article 5 Agreement & Contract</span>
-            </div>
-            <div class="row">
-              <span class="label">Environment</span>
-              <span class="val" style="text-transform: uppercase;">${agreement.environment || 'sandbox'}</span>
-            </div>
-          </div>
-        </div>
+// @desc    Employee sends an objection / query to Admin before signing
+// @route   POST /api/agreements/:id/objection
+// @access  Private (Target Employee ONLY)
+const raiseAgreementObjection = async (req, res) => {
+  try {
+    const companyId = getCompanyId(req);
+    const { message } = req.body;
 
-        <!-- DOCUMENT TITLE & PREAMBLE -->
-        <div class="doc-header">
-          <h1>${agreement.title}</h1>
-          <p>Agreement Reference Code: <strong>${agreement.agreement_id}</strong> • Date: ${signedDate.split(',')[0]}</p>
-        </div>
-        `
-        : `
-        <!-- RUNNING HEADER FOR SUBSEQUENT PAGES -->
-        <div class="running-header">
-          <span>${agreement.title}</span>
-          <span>Doc ID: ${agreement.agreement_id} • Page ${pg.pageNumber} of ${totalPages}</span>
-        </div>
-        `;
+    const agreement = await Agreement.findOne({ _id: req.params.id, company: companyId });
+    if (!agreement) {
+      return res.status(404).json({ success: false, message: 'Agreement not found' });
+    }
 
-      const footerSection = isLastPage
-        ? `
-        <!-- EXECUTION SIGNATURES -->
-        <div class="signature-grid">
-          <div class="sig-box">
-            <div class="title">FIRST PARTY / AUTHORIZED SIGNATORY</div>
-            <div class="name">${companyName}</div>
-            <div style="font-size: 11px; color: #64748b; margin-top: 2px;">Corporate Legal Authority</div>
-            <div class="seal">✓ Digitally Signed & Sealed</div>
-          </div>
+    if (String(agreement.employee) !== String(req.user._id)) {
+      return res.status(403).json({
+        success: false,
+        message: 'Only the assigned employee can raise an objection on this agreement.',
+      });
+    }
 
-          <div class="sig-box">
-            <div class="title">SECOND PARTY / RECIPIENT SIGNATURE</div>
-            <div class="name">${signerName}</div>
-            <div style="font-size: 11px; color: #64748b; margin-top: 2px;">${signerRole} • ${signerEmail}</div>
-            <div class="seal" style="background: #e0f2fe; color: #0369a1; border-color: #bae6fd;">✓ Signed via Aadhaar eSign</div>
-          </div>
-        </div>
+    if (
+      agreement.status === 'Signed' ||
+      agreement.employeeSignature?.isLocked ||
+      agreement.employeeSignature?.signedAt
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: 'Cannot raise an objection because this agreement is already signed and locked.',
+      });
+    }
 
-        <!-- DIGITAL CERTIFICATE AUDIT TRAIL -->
-        <div class="audit-certificate">
-          <h4>🛡️ Digital eSign Audit Trail &amp; Electronic Signature Certificate</h4>
-          <div class="audit-grid">
-            <div>
-              <span>Verification Engine</span>
-              <strong>${verificationMethod}</strong>
-            </div>
-            <div>
-              <span>Certificate Status</span>
-              <strong style="color: #059669;">${certificateValidity}</strong>
-            </div>
-            <div>
-              <span>Signer Verified Name</span>
-              <strong>${signerName}</strong>
-            </div>
-            <div>
-              <span>Signer Official IP</span>
-              <strong>${ipAddress}</strong>
-            </div>
-            <div>
-              <span>Execution Timestamp</span>
-              <strong>${signedDate}</strong>
-            </div>
-            <div>
-              <span>Document Checksum</span>
-              <strong style="font-family: monospace; font-size: 10px;">SHA256:${agreement.agreement_id.replace(/-/g, '').slice(0, 16)}...</strong>
-            </div>
-          </div>
-        </div>
-        `
-        : '';
+    if (!message || !String(message).trim()) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please enter your objection details to send to Admin.',
+      });
+    }
 
-      return `
-      <div class="page-sheet">
-        <div class="page-content-wrapper">
-          ${headerContent}
-          <div class="doc-body">
-            ${pg.content}
-          </div>
-          ${footerSection}
-        </div>
-        <div class="page-footer">
-          <span>Official E-Agreement Document • Confidentially Protected</span>
-          <span>Page ${pg.pageNumber} of ${totalPages}</span>
-        </div>
-      </div>
-      `;
-    }).join('\n');
+    agreement.objections.push({
+      message: String(message).trim(),
+      raisedBy: req.user._id,
+      raisedByName: req.user.name,
+      raisedAt: new Date(),
+      status: 'Open',
+    });
+    agreement.status = 'Objection Raised';
 
-    // Generate self-contained HTML page with printable CSS
+    await agreement.save();
+
+    // Notify Admin who created it + company Admins
+    const adminIds = new Set();
+    if (agreement.createdBy) adminIds.add(String(agreement.createdBy));
+    const admins = await User.find({
+      company: companyId,
+      role: { $in: ['Admin', 'CTO'] },
+      isActive: { $ne: false },
+    })
+      .select('_id')
+      .lean();
+    admins.forEach((a) => adminIds.add(String(a._id)));
+
+    await Promise.all(
+      Array.from(adminIds).map((aId) =>
+        notifyUser({
+          userId: aId,
+          companyId,
+          title: `Objection Raised on Agreement: ${agreement.title}`,
+          message: `${req.user.name} raised an objection on "${agreement.title}" (${agreement.agreementCode}): "${String(message).trim().slice(0, 120)}"`,
+          link: '/admin/e-agreements',
+        })
+      )
+    );
+
+    logAudit({
+      req,
+      action: 'AGREEMENT_OBJECTION_RAISED',
+      category: 'HR',
+      status: 'SUCCESS',
+      details: { agreementCode: agreement.agreementCode, employee: req.user.name },
+    });
+
+    const populated = await Agreement.findById(agreement._id)
+      .populate('employee', 'name email role designation department employeeId avatar')
+      .populate('createdBy', 'name email role');
+
+    res.json({
+      success: true,
+      message: 'Your objection has been sent to the Admin for review.',
+      data: populated,
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+// @desc    Render printable A4 HTML view with background letterhead & 2 coordinate signatures
+// @route   GET /api/agreements/:id/view
+// @access  Public / Direct Browser Print View
+const renderAgreementPrintableView = async (req, res) => {
+  try {
+    const shouldPrint = req.query.print === 'true';
+    const agreement = await Agreement.findById(req.params.id)
+      .populate('company', 'name address phone contactEmail')
+      .populate('employee', 'name email designation employeeId')
+      .populate('createdBy', 'name email');
+
+    if (!agreement) {
+      return res.status(404).send('<h2 style="font-family:sans-serif;text-align:center;margin-top:40px;">Agreement Not Found</h2>');
+    }
+
+    const adminCoord = agreement.adminSignatureCoord || { x: 8, y: 78, width: 32, height: 13, label: 'Admin Signature' };
+    const empCoord = agreement.employeeSignatureCoord || { x: 60, y: 78, width: 32, height: 13, label: 'Employee Signature' };
+
+    const adminSignedDate = agreement.adminSignature?.signedAt
+      ? new Date(agreement.adminSignature.signedAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })
+      : '';
+    const empSignedDate = agreement.employeeSignature?.signedAt
+      ? new Date(agreement.employeeSignature.signedAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })
+      : '';
+
+    const letterheadBgStyle = agreement.letterheadUrl
+      ? `background-image: url('${agreement.letterheadUrl}'); background-size: 100% 100%; background-repeat: no-repeat; background-position: center;`
+      : 'background: #ffffff;';
+
     const html = `<!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>${agreement.title} - ${agreement.agreement_id}</title>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${agreement.title} - ${agreement.agreementCode}</title>
   <style>
-    * { box-sizing: border-box; margin: 0; padding: 0; }
+    * { box-sizing: border-box; margin: 0; padding: 0; -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
     body {
-      font-family: 'Times New Roman', Georgia, serif;
+      font-family: 'Georgia', 'Times New Roman', serif;
       background: #e2e8f0;
       color: #0f172a;
-      line-height: 1.6;
       padding: 20px;
     }
     .toolbar {
-      position: sticky;
-      top: 10px;
-      z-index: 1000;
-      max-width: 840px;
-      margin: 0 auto 20px auto;
+      max-width: 794px;
+      margin: 0 auto 16px auto;
       background: #0f172a;
       color: #fff;
-      padding: 12px 20px;
-      border-radius: 14px;
+      padding: 12px 18px;
+      border-radius: 12px;
       display: flex;
       align-items: center;
       justify-content: space-between;
-      box-shadow: 0 10px 25px rgba(0,0,0,0.25);
-    }
-    .toolbar h1 {
-      font-size: 14px;
       font-family: system-ui, sans-serif;
-      font-weight: 700;
     }
-    .toolbar .btn {
-      background: #10b981;
+    .toolbar button {
+      background: #4f46e5;
       color: #fff;
       border: none;
       padding: 8px 16px;
       border-radius: 8px;
       font-weight: 700;
-      font-family: system-ui, sans-serif;
       font-size: 13px;
       cursor: pointer;
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      transition: background 0.2s;
     }
-    .toolbar .btn:hover {
-      background: #059669;
-    }
-    .page-sheet {
-      max-width: 840px;
-      margin: 0 auto 30px auto;
-      background: #ffffff;
-      padding: 50px 60px;
-      border-radius: 6px;
-      box-shadow: 0 6px 24px rgba(0,0,0,0.08);
-      border: 1px solid #cbd5e1;
+    .a4-sheet {
+      width: 794px;
+      min-height: 1123px;
+      margin: 0 auto;
       position: relative;
-      min-height: 1050px;
-      display: flex;
-      flex-direction: column;
-      justify-content: space-between;
+      background-color: #ffffff;
+      ${letterheadBgStyle}
+      box-shadow: 0 10px 30px rgba(0,0,0,0.15);
+      overflow: hidden;
     }
-    .page-content-wrapper {
-      flex: 1;
+    .content-layer {
+      position: relative;
+      z-index: 2;
+      padding-top: ${agreement.contentPaddingTop || 130}px;
+      padding-bottom: ${agreement.contentPaddingBottom || 80}px;
+      padding-left: ${agreement.contentPaddingX || 48}px;
+      padding-right: ${agreement.contentPaddingX || 48}px;
     }
-    .running-header {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      border-bottom: 1px solid #cbd5e1;
-      padding-bottom: 8px;
-      margin-bottom: 24px;
-      font-family: system-ui, sans-serif;
-      font-size: 11px;
-      color: #64748b;
-      text-transform: uppercase;
-    }
-    .stamp-certificate {
-      border: 2px solid #065f46;
-      background: #f0fdf4;
-      padding: 16px;
-      margin-bottom: 30px;
-      border-radius: 6px;
-      font-family: system-ui, sans-serif;
-      font-size: 11px;
-    }
-    .stamp-header {
+    .doc-title {
+      font-size: 20px;
+      font-weight: 800;
       text-align: center;
-      border-bottom: 2px solid #065f46;
-      padding-bottom: 8px;
-      margin-bottom: 12px;
-    }
-    .stamp-header h2 {
-      font-size: 13px;
-      font-weight: 900;
-      color: #064e3b;
-      letter-spacing: 1px;
-      text-transform: uppercase;
-    }
-    .stamp-header h3 {
-      font-size: 11px;
-      color: #047857;
-      font-weight: 700;
-      text-transform: uppercase;
-    }
-    .stamp-grid {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 8px 16px;
-    }
-    .stamp-grid .row {
-      display: flex;
-      justify-content: space-between;
-      border-bottom: 1px dashed #a7f3d0;
-      padding-bottom: 2px;
-    }
-    .stamp-grid .label {
-      color: #065f46;
-      font-weight: 600;
-    }
-    .stamp-grid .val {
-      font-weight: 700;
-      color: #022c22;
-    }
-    .doc-header {
-      text-align: center;
-      margin-bottom: 30px;
-      border-bottom: 2px double #0f172a;
-      padding-bottom: 15px;
-    }
-    .doc-header h1 {
-      font-size: 22px;
-      font-weight: 900;
-      letter-spacing: 0.5px;
       text-transform: uppercase;
       margin-bottom: 6px;
-    }
-    .doc-header p {
-      font-size: 13px;
-      color: #475569;
-      font-family: system-ui, sans-serif;
-    }
-    .doc-body {
-      font-size: 14.5px;
-      line-height: 1.8;
-      text-align: justify;
-      margin-bottom: 24px;
-    }
-    .doc-body p { margin-bottom: 14px; }
-    .doc-body strong { font-weight: 700; color: #020617; }
-    .doc-body table {
-      width: 100%;
-      border-collapse: collapse;
-      margin: 15px 0;
-      font-size: 13px;
-    }
-    .doc-body table, .doc-body th, .doc-body td {
-      border: 1px solid #94a3b8;
-      padding: 8px 12px;
-    }
-    .doc-body th { background: #f8fafc; font-weight: 700; }
-    .signature-grid {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 30px;
-      margin-top: 36px;
-      padding-top: 20px;
-      border-top: 1px solid #cbd5e1;
-      font-family: system-ui, sans-serif;
-    }
-    .sig-box {
-      border: 1px solid #cbd5e1;
-      border-radius: 8px;
-      padding: 16px;
-      background: #fafafa;
-    }
-    .sig-box .title {
-      font-size: 11px;
-      font-weight: 800;
-      text-transform: uppercase;
-      color: #64748b;
-      margin-bottom: 8px;
-    }
-    .sig-box .name {
-      font-size: 14px;
-      font-weight: 800;
       color: #0f172a;
     }
-    .sig-box .seal {
-      margin-top: 12px;
-      display: inline-block;
-      padding: 4px 10px;
-      background: #dcfce7;
-      color: #166534;
-      font-size: 10px;
-      font-weight: 800;
-      border-radius: 4px;
-      border: 1px solid #86efac;
-    }
-    .audit-certificate {
-      margin-top: 30px;
-      padding: 18px;
-      border: 2px solid #10b981;
-      background: #ecfdf5;
-      border-radius: 8px;
+    .doc-meta {
       font-family: system-ui, sans-serif;
-    }
-    .audit-certificate h4 {
-      font-size: 12px;
-      font-weight: 900;
-      color: #065f46;
-      text-transform: uppercase;
-      letter-spacing: 0.5px;
-      margin-bottom: 10px;
-      display: flex;
-      align-items: center;
-      gap: 6px;
-    }
-    .audit-grid {
-      display: grid;
-      grid-template-columns: repeat(2, 1fr);
-      gap: 8px 20px;
       font-size: 11px;
-      color: #334155;
+      text-align: center;
+      color: #475569;
+      margin-bottom: 20px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid rgba(15, 23, 42, 0.15);
     }
-    .audit-grid div { display: flex; flex-direction: column; }
-    .audit-grid span { color: #64748b; font-size: 10px; }
-    .audit-grid strong { color: #0f172a; font-weight: 700; }
-    .page-footer {
-      border-top: 1px solid #e2e8f0;
-      padding-top: 12px;
-      margin-top: 24px;
+    .doc-body {
+      font-size: 13.5px;
+      line-height: 1.7;
+      text-align: justify;
+    }
+    .doc-body p { margin-bottom: 10px; }
+    .doc-body table { width: 100%; border-collapse: collapse; margin: 12px 0; font-size: 12px; }
+    .doc-body th, .doc-body td { border: 1px solid #94a3b8; padding: 6px 8px; }
+    .sig-box {
+      position: absolute;
+      z-index: 5;
       display: flex;
-      justify-content: space-between;
-      align-items: center;
+      flex-direction: column;
+      justify-content: flex-end;
+      padding: 6px 8px;
       font-family: system-ui, sans-serif;
+    }
+    .sig-box img {
+      max-height: 64px;
+      max-width: 100%;
+      object-fit: contain;
+      object-position: left bottom;
+      margin-bottom: 4px;
+    }
+    .sig-line {
+      border-top: 1px solid #334155;
+      padding-top: 4px;
       font-size: 10px;
-      color: #64748b;
+      font-weight: 700;
+      color: #0f172a;
+    }
+    .sig-sub {
+      font-size: 9px;
+      color: #475569;
     }
     @media print {
       body { background: #fff !important; padding: 0 !important; }
       .toolbar { display: none !important; }
-      .page-sheet {
-        border: none !important;
+      .a4-sheet {
         box-shadow: none !important;
-        padding: 0 !important;
         margin: 0 !important;
-        page-break-after: always !important;
-        break-after: page !important;
-        min-height: auto !important;
-      }
-      .page-sheet:last-child {
-        page-break-after: auto !important;
-        break-after: auto !important;
+        width: 210mm;
+        height: 297mm;
+        page-break-after: avoid;
       }
       @page {
         size: A4;
-        margin: 15mm;
+        margin: 0;
       }
     }
   </style>
@@ -1554,44 +903,64 @@ const renderAgreementDocument = async (req, res) => {
 <body>
   <div class="toolbar">
     <div>
-      <h1>${agreement.title}</h1>
-      <span style="font-size: 11px; opacity: 0.8; font-family: monospace;">Doc ID: ${agreement.agreement_id} • ${totalPages} Page(s)</span>
+      <strong style="font-size:14px;">${agreement.title}</strong>
+      <div style="font-size:11px;opacity:0.8;">Code: ${agreement.agreementCode} • Status: ${agreement.status}</div>
     </div>
-    <div style="display: flex; gap: 8px;">
-      <button class="btn" onclick="window.print()">
-        🖨️ Print / Save as PDF
-      </button>
-    </div>
+    <button onclick="window.print()">Print / Download PDF</button>
   </div>
 
-  <div class="pages-wrapper">
-    ${pageSheetsHtml}
-  </div>
+  <div class="a4-sheet">
+    <div class="content-layer">
+      <div class="doc-title">${agreement.title}</div>
+      <div class="doc-meta">
+        Agreement ID: <strong>${agreement.agreementCode}</strong> • Prepared for: <strong>${agreement.employeeName}</strong> • Status: <strong>${agreement.status}</strong>
+      </div>
+      <div class="doc-body">${agreement.content || ''}</div>
+    </div>
 
-  ${shouldPrint ? '<script>window.onload = function() { setTimeout(function() { window.print(); }, 400); };</script>' : ''}
+    <!-- Coordinate 1: Admin Signature -->
+    <div class="sig-box" style="left:${adminCoord.x}%; top:${adminCoord.y}%; width:${adminCoord.width}%; height:${adminCoord.height}%;">
+      ${
+        agreement.adminSignature?.signatureData
+          ? `<img src="${agreement.adminSignature.signatureData}" alt="Admin Signature" />`
+          : `<div style="font-size:10px;color:#94a3b8;font-style:italic;">Pending Admin Signature</div>`
+      }
+      <div class="sig-line">${adminCoord.label || 'Admin / Authorized Signatory'}</div>
+      <div class="sig-sub">${agreement.adminSignature?.signerName || agreement.createdByName || 'Admin'}${adminSignedDate ? ' • ' + adminSignedDate : ''}</div>
+    </div>
+
+    <!-- Coordinate 2: Employee Signature -->
+    <div class="sig-box" style="left:${empCoord.x}%; top:${empCoord.y}%; width:${empCoord.width}%; height:${empCoord.height}%;">
+      ${
+        agreement.employeeSignature?.signatureData
+          ? `<img src="${agreement.employeeSignature.signatureData}" alt="Employee Signature" />`
+          : `<div style="font-size:10px;color:#94a3b8;font-style:italic;">Pending Employee Signature</div>`
+      }
+      <div class="sig-line">${empCoord.label || 'Employee Signature'}</div>
+      <div class="sig-sub">${agreement.employeeSignature?.signerName || agreement.employeeName || 'Employee'}${empSignedDate ? ' • ' + empSignedDate : ''}</div>
+    </div>
+  </div>
+  ${shouldPrint ? '<script>window.onload = function() { setTimeout(function() { window.print(); }, 350); };</script>' : ''}
 </body>
 </html>`;
 
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.send(html);
   } catch (err) {
-    res.status(500).send(`<h3>Error generating agreement document:</h3><p>${err.message}</p>`);
+    res.status(500).send(`<h3>Error rendering agreement:</h3><p>${err.message}</p>`);
   }
 };
 
 module.exports = {
-  getAgreementConfig,
-  updateAgreementConfig,
-  testAgreementConnection,
-  getCompanySignerUsers,
-  getTemplates,
-  getTemplateById,
-  createOrUpdateTemplate,
-  deleteTemplate,
-  initiateAgreement,
+  getAgreementEmployees,
+  uploadAgreementLetterhead,
   getAgreements,
+  getMyAgreements,
   getAgreementById,
-  checkAgreementStatus,
-  getAgreementStats,
-  renderAgreementDocument,
+  createAgreement,
+  updateAgreement,
+  deleteAgreement,
+  signAgreementByEmployee,
+  raiseAgreementObjection,
+  renderAgreementPrintableView,
 };

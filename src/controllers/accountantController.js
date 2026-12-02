@@ -1,10 +1,44 @@
 const ClientInvoice = require('../models/ClientInvoice');
 const ClientPayment = require('../models/ClientPayment');
+const GstConfig = require('../models/GstConfig');
 const Project = require('../models/Project');
 const User = require('../models/User');
 const Company = require('../models/Company');
 const { sendRealTimeNotification } = require('../utils/socketService');
 const { logAudit } = require('../utils/auditLogger');
+
+const round2 = (num) => Math.round((Number(num) || 0) * 100) / 100;
+
+// Helper to get or initialize company GST configuration
+const getOrCreateCompanyGstConfig = async (companyId) => {
+  let config = await GstConfig.findOne({ company: companyId });
+  if (!config) {
+    config = await GstConfig.create({ company: companyId });
+  }
+  return config;
+};
+
+// Helper to extract normalized tax breakdown array from any invoice (supports legacy + dynamic)
+const extractInvoiceTaxComponents = (inv) => {
+  if (Array.isArray(inv.taxBreakdown) && inv.taxBreakdown.length > 0) {
+    return inv.taxBreakdown.map((t) => ({
+      name: t.name,
+      rate: Number(t.rate) || 0,
+      amount: Number(t.amount) || 0,
+    }));
+  }
+  const list = [];
+  if (Number(inv.cgstAmount) > 0) {
+    list.push({ name: 'CGST', rate: Number(inv.cgstRate) || 9, amount: Number(inv.cgstAmount) || 0 });
+  }
+  if (Number(inv.sgstAmount) > 0) {
+    list.push({ name: 'SGST', rate: Number(inv.sgstRate) || 9, amount: Number(inv.sgstAmount) || 0 });
+  }
+  if (Number(inv.igstAmount) > 0) {
+    list.push({ name: 'IGST', rate: Number(inv.igstRate) || 18, amount: Number(inv.igstAmount) || 0 });
+  }
+  return list;
+};
 
 // Helper to get company ID from authenticated user
 const getUserCompanyId = (user) => {
@@ -26,10 +60,11 @@ const getAccountantSummary = async (req, res) => {
       return res.status(400).json({ message: 'User must belong to a company' });
     }
 
-    const [invoices, payments, companyDoc] = await Promise.all([
+    const [invoices, payments, companyDoc, gstConfig] = await Promise.all([
       ClientInvoice.find({ company: companyId }).sort({ invoiceDate: -1 }),
       ClientPayment.find({ company: companyId }).sort({ paymentDate: -1 }),
       Company.findById(companyId).select('name gstNumber address phone contactEmail registrationNumber'),
+      getOrCreateCompanyGstConfig(companyId),
     ]);
 
     let totalInvoiced = 0;
@@ -40,6 +75,7 @@ const getAccountantSummary = async (req, res) => {
     let cgstTotal = 0;
     let sgstTotal = 0;
     let igstTotal = 0;
+    const taxByNameMap = {};
 
     let draftCount = 0;
     let sentCount = 0;
@@ -64,6 +100,12 @@ const getAccountantSummary = async (req, res) => {
       cgstTotal += Number(inv.cgstAmount) || 0;
       sgstTotal += Number(inv.sgstAmount) || 0;
       igstTotal += Number(inv.igstAmount) || 0;
+
+      const breakdown = extractInvoiceTaxComponents(inv);
+      breakdown.forEach((comp) => {
+        const key = (comp.name || 'Tax').trim();
+        taxByNameMap[key] = round2((taxByNameMap[key] || 0) + (Number(comp.amount) || 0));
+      });
 
       const due = Number(inv.balanceDue) || 0;
       totalOutstanding += due;
@@ -137,9 +179,15 @@ const getAccountantSummary = async (req, res) => {
     const collectionRate =
       totalInvoiced > 0 ? Math.min(100, Math.round((totalPaid / totalInvoiced) * 100)) : 0;
 
+    const taxBreakdownTotals = Object.entries(taxByNameMap).map(([name, amount]) => ({
+      name,
+      amount: round2(amount),
+    }));
+
     res.json({
       success: true,
       company: companyDoc,
+      gstConfig,
       summary: {
         totalInvoiced,
         totalPaid,
@@ -150,6 +198,7 @@ const getAccountantSummary = async (req, res) => {
         cgstTotal,
         sgstTotal,
         igstTotal,
+        taxBreakdownTotals,
         invoiceCounts: {
           total: invoices.length,
           draft: draftCount,
@@ -258,58 +307,257 @@ const getClientInvoiceById = async (req, res) => {
   }
 };
 
-// Helper: Calculate invoice line items and tax totals
-const computeInvoiceTotals = (items = [], discount = 0, isInterstate = false) => {
+// Helper: Normalize component list [{ name, rate }]
+const normalizeTaxComponents = (list = []) => {
+  if (!Array.isArray(list)) return [];
+  return list
+    .filter((c) => c && String(c.name || '').trim())
+    .map((c) => ({
+      name: String(c.name).trim(),
+      rate: Math.max(0, Number(c.rate) || 0),
+    }));
+};
+
+// Helper: Calculate invoice line items and dynamic tax totals
+const computeInvoiceTotals = (
+  items = [],
+  discount = 0,
+  isInterstate = false,
+  options = {}
+) => {
+  const { gstConfig = null, taxSlabId = '', customTaxComponents = null, useCustomTaxBreakdown = false } = options;
+  const slabs = Array.isArray(gstConfig?.taxSlabs) ? gstConfig.taxSlabs : [];
+  const defaultSlab = slabs.find((s) => s.isDefault) || slabs[0] || null;
+  const disc = Number(discount) >= 0 ? Number(discount) : 0;
+
+  const findSlabById = (id) => {
+    if (!id) return null;
+    return slabs.find((s) => String(s._id) === String(id) || s.code === id) || null;
+  };
+
+  const getFallbackComponents = (gstRate) => {
+    const rate = Number(gstRate) >= 0 ? Number(gstRate) : 18;
+    if (isInterstate) {
+      return [{ name: 'IGST', rate }];
+    }
+    const half = round2(rate / 2);
+    return [
+      { name: 'CGST', rate: half },
+      { name: 'SGST', rate: round2(rate - half) },
+    ];
+  };
+
+  // Mode A: Invoice-level custom tax breakdown override (e.g., user customized CGST/SGST/Cess directly on invoice)
+  const normalizedCustom = useCustomTaxBreakdown ? normalizeTaxComponents(customTaxComponents) : [];
+  if (useCustomTaxBreakdown && normalizedCustom.length > 0) {
+    let subtotal = 0;
+    const totalCustomRate = normalizedCustom.reduce((sum, c) => sum + c.rate, 0);
+
+    const processedItems = items.map((item) => {
+      const qty = Number(item.quantity) > 0 ? Number(item.quantity) : 1;
+      const rate = Number(item.rate) || 0;
+      const amount = round2(qty * rate);
+      const itemTaxComps = normalizedCustom.map((c) => ({
+        name: c.name,
+        rate: c.rate,
+        amount: round2((amount * c.rate) / 100),
+      }));
+      const gstAmount = round2(itemTaxComps.reduce((s, t) => s + t.amount, 0));
+      subtotal += amount;
+
+      return {
+        description: item.description,
+        sacHsnCode: item.sacHsnCode || '998314',
+        quantity: qty,
+        unit: item.unit || 'Milestone',
+        rate,
+        amount,
+        taxSlabId: item.taxSlabId || taxSlabId || 'CUSTOM',
+        taxSlabName: item.taxSlabName || 'Custom Tax Rule',
+        taxComponents: itemTaxComps,
+        gstRate: round2(totalCustomRate),
+        gstAmount,
+        total: round2(amount + gstAmount),
+      };
+    });
+
+    const taxableBase = Math.max(0, round2(subtotal - disc));
+    const taxBreakdown = normalizedCustom.map((c) => ({
+      name: c.name,
+      rate: c.rate,
+      amount: round2((taxableBase * c.rate) / 100),
+    }));
+    const totalTax = round2(taxBreakdown.reduce((s, t) => s + t.amount, 0));
+    const totalAmount = round2(taxableBase + totalTax);
+
+    let cgstAmount = 0;
+    let sgstAmount = 0;
+    let igstAmount = 0;
+    let cgstRate = 0;
+    let sgstRate = 0;
+    let igstRate = 0;
+
+    taxBreakdown.forEach((t) => {
+      const lname = t.name.toLowerCase();
+      if (lname.includes('cgst')) {
+        cgstAmount += t.amount;
+        cgstRate += t.rate;
+      } else if (lname.includes('sgst') || lname.includes('utgst')) {
+        sgstAmount += t.amount;
+        sgstRate += t.rate;
+      } else if (lname.includes('igst')) {
+        igstAmount += t.amount;
+        igstRate += t.rate;
+      }
+    });
+
+    return {
+      items: processedItems,
+      subtotal: round2(subtotal),
+      discount: disc,
+      isInterstate,
+      taxSlabId: taxSlabId || 'CUSTOM',
+      taxSlabName: 'Custom Dynamic Tax',
+      taxBreakdown,
+      cgstRate: round2(cgstRate),
+      cgstAmount: round2(cgstAmount),
+      sgstRate: round2(sgstRate),
+      sgstAmount: round2(sgstAmount),
+      igstRate: round2(igstRate),
+      igstAmount: round2(igstAmount),
+      totalTax,
+      totalAmount,
+    };
+  }
+
+  // Mode B: Per-item / Slab-based dynamic GST calculation
   let subtotal = 0;
   let totalTax = 0;
-  let cgstTotal = 0;
-  let sgstTotal = 0;
-  let igstTotal = 0;
+  const breakdownAggregator = new Map();
 
   const processedItems = items.map((item) => {
     const qty = Number(item.quantity) > 0 ? Number(item.quantity) : 1;
     const rate = Number(item.rate) || 0;
-    const amount = Math.round(qty * rate * 100) / 100;
-    const gstRate = Number(item.gstRate) >= 0 ? Number(item.gstRate) : 18;
-    const gstAmount = Math.round(((amount * gstRate) / 100) * 100) / 100;
-    const total = amount + gstAmount;
+    const amount = round2(qty * rate);
+
+    const matchedSlab = findSlabById(item.taxSlabId || taxSlabId);
+    let comps = [];
+    let resolvedSlabName = item.taxSlabName || '';
+
+    if (Array.isArray(item.taxComponents) && item.taxComponents.length > 0 && !matchedSlab) {
+      comps = normalizeTaxComponents(item.taxComponents);
+    } else if (matchedSlab) {
+      resolvedSlabName = matchedSlab.name;
+      comps = normalizeTaxComponents(
+        isInterstate ? matchedSlab.interStateComponents : matchedSlab.intraStateComponents
+      );
+    } else if (
+      item.gstRate !== undefined &&
+      item.gstRate !== null &&
+      item.gstRate !== ''
+    ) {
+      // Match slab by total percentage if exists, else fallback split using default component names
+      const targetPct = Number(item.gstRate);
+      const rateMatchedSlab = slabs.find((s) => {
+        const list = isInterstate ? s.interStateComponents : s.intraStateComponents;
+        const sumPct = (list || []).reduce((acc, c) => acc + (Number(c.rate) || 0), 0);
+        return Math.abs(sumPct - targetPct) < 0.001;
+      });
+      if (rateMatchedSlab) {
+        resolvedSlabName = rateMatchedSlab.name;
+        comps = normalizeTaxComponents(
+          isInterstate ? rateMatchedSlab.interStateComponents : rateMatchedSlab.intraStateComponents
+        );
+      } else {
+        comps = getFallbackComponents(targetPct);
+      }
+    } else if (defaultSlab) {
+      resolvedSlabName = defaultSlab.name;
+      comps = normalizeTaxComponents(
+        isInterstate ? defaultSlab.interStateComponents : defaultSlab.intraStateComponents
+      );
+    } else {
+      comps = getFallbackComponents(18);
+    }
+
+    const itemTaxComps = comps.map((c) => {
+      const cAmt = round2((amount * c.rate) / 100);
+      const aggKey = `${c.name}__${c.rate}`;
+      const prev = breakdownAggregator.get(aggKey) || { name: c.name, rate: c.rate, amount: 0 };
+      prev.amount = round2(prev.amount + cAmt);
+      breakdownAggregator.set(aggKey, prev);
+      return {
+        name: c.name,
+        rate: c.rate,
+        amount: cAmt,
+      };
+    });
+
+    const gstRate = round2(itemTaxComps.reduce((s, c) => s + c.rate, 0));
+    const gstAmount = round2(itemTaxComps.reduce((s, c) => s + c.amount, 0));
+    const total = round2(amount + gstAmount);
 
     subtotal += amount;
     totalTax += gstAmount;
 
-    if (isInterstate) {
-      igstTotal += gstAmount;
-    } else {
-      cgstTotal += gstAmount / 2;
-      sgstTotal += gstAmount / 2;
-    }
-
     return {
       description: item.description,
-      sacHsnCode: item.sacHsnCode || '998314',
+      sacHsnCode: item.sacHsnCode || matchedSlab?.sacHsnCode || '998314',
       quantity: qty,
       unit: item.unit || 'Milestone',
       rate,
       amount,
+      taxSlabId: matchedSlab ? String(matchedSlab._id) : item.taxSlabId || '',
+      taxSlabName: resolvedSlabName,
+      taxComponents: itemTaxComps,
       gstRate,
       gstAmount,
       total,
     };
   });
 
-  const disc = Number(discount) >= 0 ? Number(discount) : 0;
-  const totalAmount = Math.max(0, subtotal - disc + totalTax);
+  const taxBreakdown = Array.from(breakdownAggregator.values());
+
+  let cgstAmount = 0;
+  let sgstAmount = 0;
+  let igstAmount = 0;
+  let cgstRate = 0;
+  let sgstRate = 0;
+  let igstRate = 0;
+
+  taxBreakdown.forEach((t) => {
+    const lname = t.name.toLowerCase();
+    if (lname.includes('cgst')) {
+      cgstAmount += t.amount;
+      cgstRate = cgstRate || t.rate;
+    } else if (lname.includes('sgst') || lname.includes('utgst')) {
+      sgstAmount += t.amount;
+      sgstRate = sgstRate || t.rate;
+    } else if (lname.includes('igst')) {
+      igstAmount += t.amount;
+      igstRate = igstRate || t.rate;
+    }
+  });
+
+  const totalAmount = Math.max(0, round2(subtotal - disc + totalTax));
+  const topSlab = findSlabById(taxSlabId) || defaultSlab;
 
   return {
     items: processedItems,
-    subtotal: Math.round(subtotal * 100) / 100,
+    subtotal: round2(subtotal),
     discount: disc,
     isInterstate,
-    cgstAmount: Math.round(cgstTotal * 100) / 100,
-    sgstAmount: Math.round(sgstTotal * 100) / 100,
-    igstAmount: Math.round(igstTotal * 100) / 100,
-    totalTax: Math.round(totalTax * 100) / 100,
-    totalAmount: Math.round(totalAmount * 100) / 100,
+    taxSlabId: taxSlabId || (topSlab ? String(topSlab._id) : ''),
+    taxSlabName: processedItems[0]?.taxSlabName || topSlab?.name || 'Standard GST',
+    taxBreakdown,
+    cgstRate: round2(cgstRate),
+    cgstAmount: round2(cgstAmount),
+    sgstRate: round2(sgstRate),
+    sgstAmount: round2(sgstAmount),
+    igstRate: round2(igstRate),
+    igstAmount: round2(igstAmount),
+    totalTax: round2(totalTax),
+    totalAmount,
   };
 };
 
@@ -341,6 +589,9 @@ const createClientInvoice = async (req, res) => {
       items = [],
       discount = 0,
       isInterstate = false,
+      taxSlabId = '',
+      customTaxComponents = null,
+      useCustomTaxBreakdown = false,
       bankDetails,
       termsAndConditions,
       notes,
@@ -373,8 +624,14 @@ const createClientInvoice = async (req, res) => {
       return res.status(400).json({ message: `Invoice number "${finalInvoiceNumber}" already exists.` });
     }
 
-    // Compute totals
-    const computed = computeInvoiceTotals(items, discount, isInterstate);
+    // Fetch company's dynamic GST configuration and compute totals
+    const gstConfig = await getOrCreateCompanyGstConfig(companyId);
+    const computed = computeInvoiceTotals(items, discount, isInterstate, {
+      gstConfig,
+      taxSlabId,
+      customTaxComponents,
+      useCustomTaxBreakdown,
+    });
 
     // Get project details if linked
     let projectName = '';
@@ -407,11 +664,14 @@ const createClientInvoice = async (req, res) => {
       subtotal: computed.subtotal,
       discount: computed.discount,
       isInterstate: computed.isInterstate,
-      cgstRate: isInterstate ? 0 : 9,
+      taxSlabId: computed.taxSlabId,
+      taxSlabName: computed.taxSlabName,
+      taxBreakdown: computed.taxBreakdown,
+      cgstRate: computed.cgstRate,
       cgstAmount: computed.cgstAmount,
-      sgstRate: isInterstate ? 0 : 9,
+      sgstRate: computed.sgstRate,
       sgstAmount: computed.sgstAmount,
-      igstRate: isInterstate ? 18 : 0,
+      igstRate: computed.igstRate,
       igstAmount: computed.igstAmount,
       totalTax: computed.totalTax,
       totalAmount: computed.totalAmount,
@@ -491,6 +751,9 @@ const updateClientInvoice = async (req, res) => {
       items,
       discount,
       isInterstate,
+      taxSlabId,
+      customTaxComponents,
+      useCustomTaxBreakdown,
       bankDetails,
       termsAndConditions,
       notes,
@@ -511,13 +774,30 @@ const updateClientInvoice = async (req, res) => {
     if (status) invoice.status = status;
 
     if (items && items.length > 0) {
-      const computed = computeInvoiceTotals(items, discount !== undefined ? discount : invoice.discount, isInterstate !== undefined ? isInterstate : invoice.isInterstate);
+      const gstConfig = await getOrCreateCompanyGstConfig(companyId);
+      const computed = computeInvoiceTotals(
+        items,
+        discount !== undefined ? discount : invoice.discount,
+        isInterstate !== undefined ? isInterstate : invoice.isInterstate,
+        {
+          gstConfig,
+          taxSlabId: taxSlabId || invoice.taxSlabId,
+          customTaxComponents,
+          useCustomTaxBreakdown,
+        }
+      );
       invoice.items = computed.items;
       invoice.subtotal = computed.subtotal;
       invoice.discount = computed.discount;
       invoice.isInterstate = computed.isInterstate;
+      invoice.taxSlabId = computed.taxSlabId;
+      invoice.taxSlabName = computed.taxSlabName;
+      invoice.taxBreakdown = computed.taxBreakdown;
+      invoice.cgstRate = computed.cgstRate;
       invoice.cgstAmount = computed.cgstAmount;
+      invoice.sgstRate = computed.sgstRate;
       invoice.sgstAmount = computed.sgstAmount;
+      invoice.igstRate = computed.igstRate;
       invoice.igstAmount = computed.igstAmount;
       invoice.totalTax = computed.totalTax;
       invoice.totalAmount = computed.totalAmount;
@@ -874,7 +1154,7 @@ const getClientLedger = async (req, res) => {
 // 5. GST & TAX REPORT (GSTR-1 SALES REGISTER)
 // ============================================================
 
-// @desc    Get GSTR-1 sales register and tax breakdown
+// @desc    Get GSTR-1 sales register and dynamic tax breakdown
 // @route   GET /api/accountant/reports/gst
 // @access  Private (Accountant, Admin, CTO, Finance)
 const getGstTaxReport = async (req, res) => {
@@ -898,34 +1178,62 @@ const getGstTaxReport = async (req, res) => {
       }
     }
 
-    const invoices = await ClientInvoice.find(query).sort({ invoiceDate: -1 });
+    const [invoices, gstConfig] = await Promise.all([
+      ClientInvoice.find(query).sort({ invoiceDate: -1 }),
+      getOrCreateCompanyGstConfig(companyId),
+    ]);
 
     let totalTaxableValue = 0;
     let totalCgst = 0;
     let totalSgst = 0;
     let totalIgst = 0;
+    let totalTaxLiability = 0;
     let totalInvoiceValue = 0;
     let b2bCount = 0;
     let b2cCount = 0;
+
+    const taxTotalsByName = {};
+    const taxColumnSet = new Set();
+
+    // Seed columns from active configured tax slabs so custom tax names show up even before first invoice
+    (gstConfig?.taxSlabs || []).forEach((slab) => {
+      if (slab.isActive === false) return;
+      (slab.intraStateComponents || []).forEach((c) => c?.name && taxColumnSet.add(c.name.trim()));
+      (slab.interStateComponents || []).forEach((c) => c?.name && taxColumnSet.add(c.name.trim()));
+    });
 
     const b2bInvoices = [];
     const b2cInvoices = [];
 
     invoices.forEach((inv) => {
-      const taxable = Number(inv.subtotal) - (Number(inv.discount) || 0);
+      const taxable = Math.max(0, round2((Number(inv.subtotal) || 0) - (Number(inv.discount) || 0)));
       totalTaxableValue += taxable;
       totalCgst += Number(inv.cgstAmount) || 0;
       totalSgst += Number(inv.sgstAmount) || 0;
       totalIgst += Number(inv.igstAmount) || 0;
+      totalTaxLiability += Number(inv.totalTax) || 0;
       totalInvoiceValue += Number(inv.totalAmount) || 0;
 
+      const breakdown = extractInvoiceTaxComponents(inv);
+      const taxByName = {};
+      breakdown.forEach((comp) => {
+        const nameKey = (comp.name || 'Tax').trim();
+        taxColumnSet.add(nameKey);
+        taxByName[nameKey] = round2((taxByName[nameKey] || 0) + (Number(comp.amount) || 0));
+        taxTotalsByName[nameKey] = round2((taxTotalsByName[nameKey] || 0) + (Number(comp.amount) || 0));
+      });
+
       const record = {
+        _id: inv._id,
         invoiceNumber: inv.invoiceNumber,
         invoiceDate: inv.invoiceDate,
         clientName: inv.clientName,
         clientCompany: inv.clientCompany,
         clientGstin: inv.clientGstin,
+        taxSlabName: inv.taxSlabName || 'Standard GST',
         taxableValue: taxable,
+        taxBreakdown: breakdown,
+        taxByName,
         cgst: inv.cgstAmount,
         sgst: inv.sgstAmount,
         igst: inv.igstAmount,
@@ -943,18 +1251,23 @@ const getGstTaxReport = async (req, res) => {
       }
     });
 
+    const taxColumns = Array.from(taxColumnSet);
+
     res.json({
       success: true,
+      gstConfig,
+      taxColumns,
+      taxTotalsByName,
       summary: {
         totalInvoices: invoices.length,
         b2bCount,
         b2cCount,
-        totalTaxableValue: Math.round(totalTaxableValue * 100) / 100,
-        totalCgst: Math.round(totalCgst * 100) / 100,
-        totalSgst: Math.round(totalSgst * 100) / 100,
-        totalIgst: Math.round(totalIgst * 100) / 100,
-        totalTaxLiability: Math.round((totalCgst + totalSgst + totalIgst) * 100) / 100,
-        totalInvoiceValue: Math.round(totalInvoiceValue * 100) / 100,
+        totalTaxableValue: round2(totalTaxableValue),
+        totalCgst: round2(totalCgst),
+        totalSgst: round2(totalSgst),
+        totalIgst: round2(totalIgst),
+        totalTaxLiability: round2(totalTaxLiability || totalCgst + totalSgst + totalIgst),
+        totalInvoiceValue: round2(totalInvoiceValue),
       },
       b2bInvoices,
       b2cInvoices,
@@ -963,6 +1276,199 @@ const getGstTaxReport = async (req, res) => {
   } catch (error) {
     console.error('Error generating GST tax report:', error);
     res.status(500).json({ message: 'Failed to generate tax report', error: error.message });
+  }
+};
+
+// ============================================================
+// 6. DYNAMIC GST & TAX CONFIGURATION MANAGEMENT
+// ============================================================
+
+// @desc    Get company dynamic GST slabs & tax component rules
+// @route   GET /api/accountant/gst-config
+// @access  Private (Accountant, Admin, CTO, Finance)
+const getGstConfig = async (req, res) => {
+  try {
+    const companyId = getUserCompanyId(req.user);
+    if (!companyId) {
+      return res.status(400).json({ message: 'User must belong to a company' });
+    }
+    const config = await getOrCreateCompanyGstConfig(companyId);
+    res.json({ success: true, data: config });
+  } catch (error) {
+    console.error('Error fetching GST config:', error);
+    res.status(500).json({ message: 'Failed to fetch GST configuration', error: error.message });
+  }
+};
+
+// @desc    Update full company GST configuration
+// @route   PUT /api/accountant/gst-config
+// @access  Private (Accountant, Admin, CTO, Finance)
+const updateGstConfig = async (req, res) => {
+  try {
+    const companyId = getUserCompanyId(req.user);
+    if (!companyId) {
+      return res.status(400).json({ message: 'User must belong to a company' });
+    }
+
+    const { intraStateLabel, interStateLabel, taxSlabs } = req.body;
+    const config = await getOrCreateCompanyGstConfig(companyId);
+
+    if (intraStateLabel !== undefined) config.intraStateLabel = String(intraStateLabel).trim() || 'Intra-State (Same State)';
+    if (interStateLabel !== undefined) config.interStateLabel = String(interStateLabel).trim() || 'Inter-State (Other State)';
+
+    if (Array.isArray(taxSlabs)) {
+      if (taxSlabs.length === 0) {
+        return res.status(400).json({ message: 'At least one GST tax rule/slab must exist.' });
+      }
+      const hasDefault = taxSlabs.some((s) => s.isDefault);
+      config.taxSlabs = taxSlabs.map((slab, idx) => ({
+        _id: slab._id || undefined,
+        name: String(slab.name || `Tax Rule ${idx + 1}`).trim(),
+        code: String(slab.code || `TAX_${idx + 1}`).trim().toUpperCase(),
+        sacHsnCode: String(slab.sacHsnCode || '998314').trim(),
+        description: String(slab.description || '').trim(),
+        isDefault: hasDefault ? Boolean(slab.isDefault) : idx === 0,
+        isActive: slab.isActive !== false,
+        intraStateComponents: normalizeTaxComponents(slab.intraStateComponents),
+        interStateComponents: normalizeTaxComponents(slab.interStateComponents),
+      }));
+    }
+
+    await config.save();
+
+    logAudit({
+      req,
+      action: 'GST_CONFIG_UPDATED',
+      category: 'FINANCE',
+      status: 'SUCCESS',
+      details: { slabsCount: config.taxSlabs.length },
+    });
+
+    res.json({
+      success: true,
+      message: 'Dynamic GST configuration updated successfully!',
+      data: config,
+    });
+  } catch (error) {
+    console.error('Error updating GST config:', error);
+    res.status(500).json({ message: 'Failed to update GST configuration', error: error.message });
+  }
+};
+
+// @desc    Add or update a single dynamic GST slab/rule
+// @route   POST /api/accountant/gst-config/slabs
+// @access  Private (Accountant, Admin, CTO, Finance)
+const upsertGstSlab = async (req, res) => {
+  try {
+    const companyId = getUserCompanyId(req.user);
+    if (!companyId) {
+      return res.status(400).json({ message: 'User must belong to a company' });
+    }
+
+    const {
+      _id,
+      name,
+      code,
+      sacHsnCode = '998314',
+      description = '',
+      isDefault = false,
+      isActive = true,
+      intraStateComponents = [],
+      interStateComponents = [],
+    } = req.body;
+
+    if (!name || !String(name).trim()) {
+      return res.status(400).json({ message: 'GST Rule / Slab name is required' });
+    }
+
+    const cleanIntra = normalizeTaxComponents(intraStateComponents);
+    const cleanInter = normalizeTaxComponents(interStateComponents);
+
+    if (cleanIntra.length === 0 && cleanInter.length === 0) {
+      return res.status(400).json({ message: 'Add at least one tax component (name & %)' });
+    }
+
+    const config = await getOrCreateCompanyGstConfig(companyId);
+
+    if (isDefault) {
+      config.taxSlabs.forEach((s) => {
+        s.isDefault = false;
+      });
+    }
+
+    const slabPayload = {
+      name: String(name).trim(),
+      code: String(code || name.replace(/[^a-zA-Z0-9]/g, '_')).trim().toUpperCase(),
+      sacHsnCode: String(sacHsnCode || '998314').trim(),
+      description: String(description || '').trim(),
+      isDefault: Boolean(isDefault),
+      isActive: isActive !== false,
+      intraStateComponents: cleanIntra,
+      interStateComponents: cleanInter,
+    };
+
+    if (_id) {
+      const existingSlab = config.taxSlabs.id(_id);
+      if (!existingSlab) {
+        return res.status(404).json({ message: 'GST rule not found' });
+      }
+      Object.assign(existingSlab, slabPayload);
+    } else {
+      config.taxSlabs.push(slabPayload);
+    }
+
+    // Ensure at least one default exists
+    if (!config.taxSlabs.some((s) => s.isDefault) && config.taxSlabs.length > 0) {
+      config.taxSlabs[0].isDefault = true;
+    }
+
+    await config.save();
+
+    res.json({
+      success: true,
+      message: _id ? `GST rule "${slabPayload.name}" updated!` : `GST rule "${slabPayload.name}" created!`,
+      data: config,
+    });
+  } catch (error) {
+    console.error('Error saving GST slab:', error);
+    res.status(500).json({ message: 'Failed to save GST rule', error: error.message });
+  }
+};
+
+// @desc    Delete a GST slab/rule
+// @route   DELETE /api/accountant/gst-config/slabs/:slabId
+// @access  Private (Accountant, Admin, CTO, Finance)
+const deleteGstSlab = async (req, res) => {
+  try {
+    const companyId = getUserCompanyId(req.user);
+    const { slabId } = req.params;
+
+    const config = await getOrCreateCompanyGstConfig(companyId);
+    if (config.taxSlabs.length <= 1) {
+      return res.status(400).json({ message: 'At least one GST rule must remain configured.' });
+    }
+
+    const target = config.taxSlabs.id(slabId);
+    if (!target) {
+      return res.status(404).json({ message: 'GST rule not found' });
+    }
+
+    config.taxSlabs.pull(slabId);
+
+    if (!config.taxSlabs.some((s) => s.isDefault) && config.taxSlabs.length > 0) {
+      config.taxSlabs[0].isDefault = true;
+    }
+
+    await config.save();
+
+    res.json({
+      success: true,
+      message: 'GST rule deleted successfully.',
+      data: config,
+    });
+  } catch (error) {
+    console.error('Error deleting GST slab:', error);
+    res.status(500).json({ message: 'Failed to delete GST rule', error: error.message });
   }
 };
 
@@ -978,5 +1484,9 @@ module.exports = {
   getClientPaymentById,
   getClientLedger,
   getGstTaxReport,
+  getGstConfig,
+  updateGstConfig,
+  upsertGstSlab,
+  deleteGstSlab,
 };
 

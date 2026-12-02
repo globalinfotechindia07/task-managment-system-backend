@@ -1,6 +1,7 @@
 const AttendancePolicy = require('../models/AttendancePolicy');
 const Attendance = require('../models/Attendance');
 const User = require('../models/User');
+const Company = require('../models/Company');
 const { logAudit } = require('../utils/auditLogger');
 
 const getDistance = (lat1, lon1, lat2, lon2) => {
@@ -508,5 +509,312 @@ exports.getAttendanceAuditLogs = async (req, res) => {
   } catch (error) {
     console.error('Error in getAttendanceAuditLogs:', error);
     res.status(500).json({ message: 'Failed to fetch attendance edit logs', error: error.message });
+  }
+};
+
+// @desc    Get monthly attendance overview (employee summaries + daily logs for a month)
+// @route   GET /api/attendance/monthly-overview
+// @access  Private (Admin / HR with attendance view permission)
+exports.getMonthlyAttendanceOverview = async (req, res) => {
+  try {
+    const now = new Date();
+    const year = Math.max(2000, Math.min(2100, Number(req.query.year) || now.getFullYear()));
+    const month = Math.max(1, Math.min(12, Number(req.query.month) || (now.getMonth() + 1)));
+    const { employeeId, department } = req.query;
+
+    let companyId = req.companyId || req.user.company?._id || req.user.company;
+    if (req.user.role === 'Super Admin' && req.query.companyId) {
+      companyId = req.query.companyId;
+    }
+
+    const company = companyId
+      ? await Company.findById(companyId).select('name companyCode email phone address logo')
+      : null;
+
+    const policy = (companyId ? await AttendancePolicy.findOne({ company: companyId }) : null) || {
+      inTime: '09:30',
+      outTime: '18:30',
+      allowedLateMarks: 3,
+      bufferMinutes: 15,
+      workingDays: ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'],
+    };
+
+    const userFilter = { role: { $nin: ['Admin', 'Super Admin'] } };
+    if (companyId) userFilter.company = companyId;
+
+    const allCompanyStaff = await User.find(userFilter)
+      .select('name email role designation department profilePicture')
+      .sort({ name: 1 });
+
+    const departments = Array.from(
+      new Set(allCompanyStaff.map((u) => u.department).filter(Boolean))
+    ).sort();
+
+    let targetUsers = allCompanyStaff;
+    if (employeeId && employeeId !== 'All') {
+      targetUsers = targetUsers.filter((u) => u._id.toString() === employeeId);
+    }
+    if (department && department !== 'All') {
+      targetUsers = targetUsers.filter((u) => u.department === department);
+    }
+
+    const pad2 = (n) => String(n).padStart(2, '0');
+    const numDays = new Date(year, month, 0).getDate();
+    const startDateStr = `${year}-${pad2(month)}-01`;
+    const endDateStr = `${year}-${pad2(month)}-${pad2(numDays)}`;
+    const todayStr = now.toISOString().split('T')[0];
+
+    const attendanceFilter = {
+      date: { $gte: startDateStr, $lte: endDateStr },
+    };
+    if (companyId) attendanceFilter.company = companyId;
+    if (employeeId && employeeId !== 'All') attendanceFilter.user = employeeId;
+
+    const attendances = await Attendance.find(attendanceFilter)
+      .populate('lastEditedBy', 'name email role')
+      .populate('editHistory.editedBy', 'name email role');
+
+    const attByUserDate = {};
+    attendances.forEach((a) => {
+      if (!a.user) return;
+      attByUserDate[`${a.user.toString()}_${a.date}`] = a;
+    });
+
+    // Fetch approved leaves overlapping the month
+    const leaveByUserDate = {};
+    try {
+      const LeaveRequest = require('../models/LeaveRequest');
+      const leaveFilter = {
+        status: 'Approved',
+        startDate: { $lte: new Date(`${endDateStr}T23:59:59.999Z`) },
+        endDate: { $gte: new Date(`${startDateStr}T00:00:00.000Z`) },
+      };
+      if (companyId) leaveFilter.company = companyId;
+      if (employeeId && employeeId !== 'All') leaveFilter.user = employeeId;
+
+      const approvedLeaves = await LeaveRequest.find(leaveFilter);
+      approvedLeaves.forEach((l) => {
+        if (!l.user || !l.startDate || !l.endDate) return;
+        const lStart = new Date(l.startDate).toISOString().split('T')[0];
+        const lEnd = new Date(l.endDate).toISOString().split('T')[0];
+        for (let d = 1; d <= numDays; d++) {
+          const dStr = `${year}-${pad2(month)}-${pad2(d)}`;
+          if (dStr >= lStart && dStr <= lEnd) {
+            leaveByUserDate[`${l.user.toString()}_${dStr}`] = l;
+          }
+        }
+      });
+    } catch {
+      // Ignore if LeaveRequest unavailable
+    }
+
+    const dayNames = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+    const policyWorkingDays = Array.isArray(policy.workingDays) && policy.workingDays.length > 0
+      ? policy.workingDays
+      : ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+
+    const monthCalendar = [];
+    let expectedWorkingDays = 0;
+    let elapsedWorkingDays = 0;
+
+    for (let day = 1; day <= numDays; day++) {
+      const dateStr = `${year}-${pad2(month)}-${pad2(day)}`;
+      const dObj = new Date(year, month - 1, day);
+      const dayOfWeek = dayNames[dObj.getDay()];
+      const isWeekend = !policyWorkingDays.includes(dayOfWeek);
+      const isFuture = dateStr > todayStr;
+
+      if (!isWeekend) {
+        expectedWorkingDays++;
+        if (!isFuture) elapsedWorkingDays++;
+      }
+
+      monthCalendar.push({ dateStr, dayOfWeek, isWeekend, isFuture });
+    }
+
+    const formatDuration = (sec) => {
+      const s = Math.max(0, Math.floor(sec || 0));
+      const h = Math.floor(s / 3600);
+      const m = Math.floor((s % 3600) / 60);
+      return h > 0 ? `${h}h ${m}m` : `${m}m`;
+    };
+
+    const isSingleEmployee = Boolean(employeeId && employeeId !== 'All');
+
+    let totalPresentMarks = 0;
+    let totalLateMarks = 0;
+    let totalHalfDays = 0;
+    let totalAbsentMarks = 0;
+    let totalLeaveMarks = 0;
+    let totalEditedMarks = 0;
+    let totalLateMinutesAll = 0;
+    let totalWorkingSecondsAll = 0;
+
+    const employeeSummaries = [];
+    const dailyRecords = [];
+
+    targetUsers.forEach((u) => {
+      const uid = u._id.toString();
+      let presentDays = 0;
+      let lateDays = 0;
+      let halfDays = 0;
+      let absentDays = 0;
+      let leaveDays = 0;
+      let editedDays = 0;
+      let userLateMinutes = 0;
+      let userWorkingSeconds = 0;
+
+      monthCalendar.forEach(({ dateStr, dayOfWeek, isWeekend, isFuture }) => {
+        const key = `${uid}_${dateStr}`;
+        const att = attByUserDate[key] || null;
+        const leave = leaveByUserDate[key] || null;
+
+        let effectiveStatus = null;
+        if (att) {
+          effectiveStatus = att.status || 'Present';
+        } else if (leave) {
+          effectiveStatus = 'On Leave';
+        } else if (isWeekend) {
+          effectiveStatus = 'Weekend';
+        } else if (isFuture) {
+          effectiveStatus = 'Upcoming';
+        } else {
+          effectiveStatus = 'Absent';
+        }
+
+        if (effectiveStatus === 'Present') presentDays++;
+        else if (effectiveStatus === 'Late') lateDays++;
+        else if (effectiveStatus === 'Half Day') halfDays++;
+        else if (effectiveStatus === 'On Leave') leaveDays++;
+        else if (effectiveStatus === 'Absent') absentDays++;
+
+        if (att?.isManuallyEdited) editedDays++;
+        const lateMins = att?.lateByMinutes || 0;
+        userLateMinutes += lateMins;
+
+        let daySec = 0;
+        if (att?.punchIn && att?.punchOut) {
+          const diffMs = new Date(att.punchOut).getTime() - new Date(att.punchIn).getTime();
+          if (diffMs > 0) {
+            daySec = Math.floor(diffMs / 1000);
+            userWorkingSeconds += daySec;
+          }
+        }
+
+        // For single employee: include all days of the month (incl. Weekend/Upcoming).
+        // For all employees: include all active/elapsed entries (Present, Late, Half Day, On Leave, Absent)
+        // and exclude future/weekend empty filler rows so tables and exports stay clean & accurate.
+        const includeInDailyList =
+          isSingleEmployee ||
+          (effectiveStatus !== 'Weekend' && effectiveStatus !== 'Upcoming');
+
+        if (includeInDailyList) {
+          dailyRecords.push({
+            date: dateStr,
+            day: dayOfWeek,
+            isWeekend,
+            isFuture,
+            user: u,
+            attendance: att,
+            leaveDetails: leave ? { type: leave.leaveType, reason: leave.reason } : null,
+            status: effectiveStatus,
+            hasPunched: Boolean(att && att.punchIn),
+            punchIn: att?.punchIn || null,
+            punchOut: att?.punchOut || null,
+            lateByMinutes: lateMins,
+            workSeconds: daySec,
+            workDuration: daySec > 0 ? formatDuration(daySec) : '—',
+            punchInPhoto: att?.punchInPhoto || null,
+            punchOutPhoto: att?.punchOutPhoto || null,
+            isManuallyEdited: Boolean(att?.isManuallyEdited),
+            lastEditedBy: att?.lastEditedBy || null,
+            lastEditedAt: att?.lastEditedAt || null,
+            editRemarks: att?.editRemarks || '',
+            editHistory: att?.editHistory || [],
+          });
+        }
+      });
+
+      totalPresentMarks += presentDays;
+      totalLateMarks += lateDays;
+      totalHalfDays += halfDays;
+      totalAbsentMarks += absentDays;
+      totalLeaveMarks += leaveDays;
+      totalEditedMarks += editedDays;
+      totalLateMinutesAll += userLateMinutes;
+      totalWorkingSecondsAll += userWorkingSeconds;
+
+      const denominator = elapsedWorkingDays > 0 ? elapsedWorkingDays : expectedWorkingDays;
+      const attendanceRate =
+        denominator > 0
+          ? Math.min(100, Math.round(((presentDays + lateDays + halfDays * 0.5) / denominator) * 100))
+          : 0;
+
+      employeeSummaries.push({
+        user: u,
+        totalDaysInMonth: numDays,
+        expectedWorkingDays,
+        elapsedWorkingDays,
+        presentDays,
+        lateDays,
+        halfDays,
+        absentDays,
+        leaveDays,
+        editedDays,
+        totalLateMinutes: userLateMinutes,
+        totalWorkingSeconds: userWorkingSeconds,
+        totalHoursFormatted: formatDuration(userWorkingSeconds),
+        attendanceRate,
+      });
+    });
+
+    // Sort dailyRecords: ascending date for single employee calendar, newest-date first + name for company-wide logs
+    if (isSingleEmployee) {
+      dailyRecords.sort((a, b) => a.date.localeCompare(b.date));
+    } else {
+      dailyRecords.sort((a, b) => {
+        const dCmp = b.date.localeCompare(a.date);
+        if (dCmp !== 0) return dCmp;
+        return (a.user?.name || '').localeCompare(b.user?.name || '');
+      });
+    }
+
+    const avgRate =
+      employeeSummaries.length > 0
+        ? Math.round(
+            employeeSummaries.reduce((acc, s) => acc + s.attendanceRate, 0) /
+              employeeSummaries.length
+          )
+        : 0;
+
+    return res.json({
+      success: true,
+      month,
+      year,
+      period: `${new Date(year, month - 1, 1).toLocaleString('en-US', { month: 'long' })} ${year}`,
+      company,
+      allEmployees: allCompanyStaff,
+      departments,
+      summary: {
+        totalStaff: employeeSummaries.length,
+        totalDaysInMonth: numDays,
+        expectedWorkingDays,
+        elapsedWorkingDays,
+        presentCount: totalPresentMarks,
+        lateCount: totalLateMarks,
+        halfDayCount: totalHalfDays,
+        absentCount: totalAbsentMarks,
+        onLeaveCount: totalLeaveMarks,
+        editedCount: totalEditedMarks,
+        totalLateMinutes: totalLateMinutesAll,
+        totalHoursFormatted: formatDuration(totalWorkingSecondsAll),
+        overallAttendanceRate: avgRate,
+      },
+      employeeSummaries,
+      dailyRecords,
+    });
+  } catch (error) {
+    console.error('Error in getMonthlyAttendanceOverview:', error);
+    res.status(500).json({ message: 'Failed to fetch monthly attendance overview', error: error.message });
   }
 };

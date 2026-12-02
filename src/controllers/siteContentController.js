@@ -1,10 +1,15 @@
 const SiteContent = require('../models/SiteContent');
-const Razorpay = require('razorpay');
-const crypto = require('crypto');
 const SubscriptionPlan = require('../models/SubscriptionPlan');
 const Notification = require('../models/Notification');
 const User = require('../models/User');
 const PublicInquiry = require('../models/PublicInquiry');
+const {
+  resolveGatewaySettings,
+  sanitizePublicGateway,
+  pickCheckoutGateway,
+  createRazorpayOrder: createRzpOrder,
+  createCashfreeOrder,
+} = require('../utils/paymentGatewayService');
 
 // Helper to ensure a single singleton document exists
 const getOrCreateContent = async () => {
@@ -34,11 +39,7 @@ exports.getPublicContent = async (req, res) => {
       faqs: (content.faqs || [])
         .filter((f) => f.isPublished !== false)
         .sort((a, b) => (a.order || 0) - (b.order || 0)),
-      paymentGateway: {
-        razorpayKeyId: content.paymentGateway?.razorpayKeyId || '',
-        isEnabled: !!content.paymentGateway?.isEnabled,
-        currency: content.paymentGateway?.currency || 'INR'
-      }
+      paymentGateway: sanitizePublicGateway(content)
     };
     res.json(sanitized);
   } catch (error) {
@@ -53,7 +54,21 @@ exports.getPublicContent = async (req, res) => {
 exports.getAdminContent = async (req, res) => {
   try {
     const content = await getOrCreateContent();
-    res.json(content);
+    const resolved = resolveGatewaySettings(content);
+    const obj = content.toObject();
+    obj.paymentGateway = {
+      activeGateway: resolved.activeGateway,
+      razorpayEnabled: resolved.razorpay.enabled,
+      razorpayKeyId: resolved.razorpay.keyId,
+      razorpayKeySecret: resolved.razorpay.keySecret,
+      cashfreeEnabled: resolved.cashfree.enabled,
+      cashfreeAppId: resolved.cashfree.appId,
+      cashfreeSecretKey: resolved.cashfree.secretKey,
+      cashfreeMode: resolved.cashfree.mode,
+      isEnabled: resolved.isEnabled,
+      currency: resolved.currency,
+    };
+    res.json(obj);
   } catch (error) {
     console.error('Error fetching admin content:', error);
     res.status(500).json({ message: 'Server error fetching content settings' });
@@ -103,18 +118,64 @@ exports.updateContent = async (req, res) => {
     if (testimonials) content.testimonials = testimonials;
     if (faqs) content.faqs = faqs;
     if (paymentGateway) {
-      let keyId = (paymentGateway.razorpayKeyId !== undefined ? paymentGateway.razorpayKeyId : content.paymentGateway?.razorpayKeyId || '').trim();
-      let keySecret = (paymentGateway.razorpayKeySecret !== undefined ? paymentGateway.razorpayKeySecret : content.paymentGateway?.razorpayKeySecret || '').trim();
+      let keyId = (
+        paymentGateway.razorpayKeyId !== undefined
+          ? paymentGateway.razorpayKeyId
+          : content.paymentGateway?.razorpayKeyId || ''
+      ).trim();
+      let keySecret = (
+        paymentGateway.razorpayKeySecret !== undefined
+          ? paymentGateway.razorpayKeySecret
+          : content.paymentGateway?.razorpayKeySecret || ''
+      ).trim();
 
       // Auto-correct if user accidentally omitted the leading 'r'
       if (keyId.startsWith('zp_test_')) keyId = 'r' + keyId;
       if (keyId.startsWith('zp_live_')) keyId = 'r' + keyId;
 
+      const cashfreeAppId = (
+        paymentGateway.cashfreeAppId !== undefined
+          ? paymentGateway.cashfreeAppId
+          : content.paymentGateway?.cashfreeAppId || ''
+      ).trim();
+      const cashfreeSecretKey = (
+        paymentGateway.cashfreeSecretKey !== undefined
+          ? paymentGateway.cashfreeSecretKey
+          : content.paymentGateway?.cashfreeSecretKey || ''
+      ).trim();
+      const cashfreeMode =
+        paymentGateway.cashfreeMode === 'production' ? 'production' : 'sandbox';
+
+      const activeGateway = ['razorpay', 'cashfree', 'both'].includes(paymentGateway.activeGateway)
+        ? paymentGateway.activeGateway
+        : content.paymentGateway?.activeGateway || 'razorpay';
+
+      const razorpayEnabled =
+        paymentGateway.razorpayEnabled !== undefined
+          ? Boolean(paymentGateway.razorpayEnabled)
+          : activeGateway === 'razorpay' || activeGateway === 'both';
+
+      const cashfreeEnabled =
+        paymentGateway.cashfreeEnabled !== undefined
+          ? Boolean(paymentGateway.cashfreeEnabled)
+          : activeGateway === 'cashfree' || activeGateway === 'both';
+
+      const anyEnabled =
+        paymentGateway.isEnabled !== undefined
+          ? Boolean(paymentGateway.isEnabled) && (razorpayEnabled || cashfreeEnabled)
+          : Boolean(razorpayEnabled || cashfreeEnabled);
+
       content.paymentGateway = {
+        activeGateway,
+        razorpayEnabled,
         razorpayKeyId: keyId,
         razorpayKeySecret: keySecret,
-        isEnabled: paymentGateway.isEnabled ?? content.paymentGateway?.isEnabled ?? false,
-        currency: (paymentGateway.currency || 'INR').trim().toUpperCase()
+        cashfreeEnabled,
+        cashfreeAppId,
+        cashfreeSecretKey,
+        cashfreeMode,
+        isEnabled: anyEnabled,
+        currency: (paymentGateway.currency || content.paymentGateway?.currency || 'INR').trim().toUpperCase(),
       };
     }
 
@@ -333,54 +394,77 @@ exports.deleteFaq = async (req, res) => {
   }
 };
 
-// @desc    Create Razorpay Order for a Subscription Plan
+// @desc    Create Payment Order (Razorpay or Cashfree) for a Subscription Plan
 // @route   POST /api/site-content/create-order
 // @access  Public
 exports.createRazorpayOrder = async (req, res) => {
   try {
-    const { planId } = req.body;
+    const { planId, gateway, customerDetails } = req.body;
     const plan = await SubscriptionPlan.findById(planId);
     if (!plan) {
       return res.status(404).json({ message: 'Subscription plan not found' });
     }
 
     const content = await getOrCreateContent();
-    const keyId = content.paymentGateway?.razorpayKeyId || process.env.RAZORPAY_KEY_ID;
-    const keySecret = content.paymentGateway?.razorpayKeySecret || process.env.RAZORPAY_KEY_SECRET;
+    const resolved = resolveGatewaySettings(content);
+    const chosenGateway = pickCheckoutGateway(resolved, gateway);
 
-    if (!keyId || !keySecret) {
+    if (!chosenGateway) {
       return res.status(400).json({
-        message: 'Online payment gateway is currently not configured. Please contact sales directly.'
+        message: 'No active online payment gateway is currently configured. Please enable Razorpay or Cashfree.',
       });
     }
 
-    const instance = new Razorpay({
-      key_id: keyId,
-      key_secret: keySecret
-    });
+    if (chosenGateway === 'cashfree') {
+      const cfOrder = await createCashfreeOrder({
+        appId: resolved.cashfree.appId,
+        secretKey: resolved.cashfree.secretKey,
+        mode: resolved.cashfree.mode,
+        orderId: `cf_plan_${Date.now()}_${plan._id.toString().slice(-4)}`,
+        amountInINR: plan.price,
+        currency: resolved.currency,
+        customerDetails: customerDetails || {},
+        orderNote: `Subscription: ${plan.name}`,
+      });
 
-    const options = {
-      amount: Math.round(plan.price * 100), // amount in paise
-      currency: 'INR',
+      return res.json({
+        mode: 'CASHFREE',
+        gateway: 'Cashfree',
+        orderId: cfOrder.orderId,
+        paymentSessionId: cfOrder.paymentSessionId,
+        cashfreeMode: cfOrder.cashfreeMode,
+        amount: plan.price,
+        currency: cfOrder.currency,
+        planName: plan.name,
+        planPrice: plan.price,
+      });
+    }
+
+    const rzpOrder = await createRzpOrder({
+      keyId: resolved.razorpay.keyId,
+      keySecret: resolved.razorpay.keySecret,
+      amountInINR: plan.price,
+      currency: resolved.currency,
       receipt: `rcpt_${Date.now()}_${plan._id.toString().slice(-4)}`,
       notes: {
         planId: plan._id.toString(),
         planName: plan.name,
-        maxEmployees: plan.maxEmployees.toString()
-      }
-    };
+        maxEmployees: String(plan.maxEmployees || 15),
+      },
+    });
 
-    const order = await instance.orders.create(options);
     res.json({
-      orderId: order.id,
-      amount: order.amount,
-      currency: order.currency,
-      keyId,
+      mode: 'RAZORPAY',
+      gateway: 'Razorpay',
+      orderId: rzpOrder.orderId,
+      amount: rzpOrder.amountPaise,
+      currency: rzpOrder.currency,
+      keyId: rzpOrder.keyId,
       planName: plan.name,
-      planPrice: plan.price
+      planPrice: plan.price,
     });
   } catch (error) {
-    console.error('Razorpay Order Error:', error);
-    res.status(500).json({ message: error.message || 'Error creating Razorpay order' });
+    console.error('Payment Order Error:', error);
+    res.status(500).json({ message: error.message || 'Error creating payment order' });
   }
 };

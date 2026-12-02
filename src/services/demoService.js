@@ -331,6 +331,123 @@ const ensureDemoBaselineData = async (demoCompany, users) => {
       }
       console.log(`[Demo Sandbox] Created ${sampleTasks.length} baseline demo tasks.`);
     }
+
+    // Check if baseline CRM pipeline deals exist in Demo Sandbox
+    const existingDealsCount = await Deal.countDocuments({ company: demoCompany._id });
+    if (existingDealsCount === 0) {
+      const demoLeadsCount = await Lead.countDocuments({ company: demoCompany._id });
+      let sampleLeads = [];
+      if (demoLeadsCount === 0) {
+        sampleLeads = await Lead.insertMany([
+          {
+            company: demoCompany._id,
+            name: 'Vikram Deshmukh',
+            companyName: 'Apex Logistics Pvt Ltd',
+            email: 'vikram@apexlogistics.in',
+            phone: '+91 98201 44510',
+            title: 'Multi-Branch ERP & Attendance Suite (120 Users)',
+            value: 320000,
+            status: 'Proposal',
+            source: 'Website',
+            priority: 'High',
+            assignedTo: adminUser._id,
+            notes: 'Demo completed; awaiting commercial proposal sign-off.',
+            isConverted: true,
+          },
+          {
+            company: demoCompany._id,
+            name: 'Neha Kulkarni',
+            companyName: 'FinEdge Advisory',
+            email: 'neha@finedge.co.in',
+            phone: '+91 97654 22190',
+            title: 'Payroll & Automated E-Agreement Workflow',
+            value: 185000,
+            status: 'Qualified',
+            source: 'LinkedIn',
+            priority: 'Medium',
+            assignedTo: leadUser._id,
+            notes: 'Interested in annual billing plan.',
+            isConverted: false,
+          },
+        ]);
+      }
+
+      const demoCustomersCount = await Customer.countDocuments({ company: demoCompany._id });
+      if (demoCustomersCount === 0) {
+        await Customer.create({
+          company: demoCompany._id,
+          name: 'Apex Logistics Pvt Ltd',
+          contactPerson: 'Vikram Deshmukh',
+          email: 'vikram@apexlogistics.in',
+          phone: '+91 98201 44510',
+          industry: 'Logistics & Supply Chain',
+          totalSpend: 240000,
+          status: 'Active',
+          notes: 'Enterprise annual subscription account',
+        });
+      }
+
+      await Deal.insertMany([
+        {
+          company: demoCompany._id,
+          title: 'Apex Logistics ERP Rollout',
+          clientName: 'Vikram Deshmukh',
+          clientCompany: 'Apex Logistics Pvt Ltd',
+          clientEmail: 'vikram@apexlogistics.in',
+          clientPhone: '+91 98201 44510',
+          amount: 320000,
+          stage: 'Proposal',
+          probability: 50,
+          expectedCloseDate: new Date(Date.now() + 10 * 24 * 60 * 60 * 1000),
+          lead: sampleLeads[0]?._id || null,
+          assignedTo: adminUser._id,
+          notes: 'Commercial proposal sent for 120 employee seats.',
+        },
+        {
+          company: demoCompany._id,
+          title: 'FinEdge Payroll & Attendance Portal',
+          clientName: 'Neha Kulkarni',
+          clientCompany: 'FinEdge Advisory',
+          clientEmail: 'neha@finedge.co.in',
+          clientPhone: '+91 97654 22190',
+          amount: 185000,
+          stage: 'Discovery',
+          probability: 20,
+          expectedCloseDate: new Date(Date.now() + 18 * 24 * 60 * 60 * 1000),
+          assignedTo: leadUser._id,
+          notes: 'Requirement discovery call scheduled.',
+        },
+        {
+          company: demoCompany._id,
+          title: 'MetroBuild Contractor Tracking License',
+          clientName: 'Siddharth Rao',
+          clientCompany: 'MetroBuild Infra',
+          clientEmail: 'siddharth@metrobuild.in',
+          clientPhone: '+91 98111 33409',
+          amount: 450000,
+          stage: 'Negotiation',
+          probability: 80,
+          expectedCloseDate: new Date(Date.now() + 5 * 24 * 60 * 60 * 1000),
+          assignedTo: adminUser._id,
+          notes: 'Final SLA and discount terms under review.',
+        },
+        {
+          company: demoCompany._id,
+          title: 'Zenith Pharma HRMS & E-Agreements',
+          clientName: 'Ananya Iyer',
+          clientCompany: 'Zenith Pharma Ltd',
+          clientEmail: 'ananya@zenithpharma.com',
+          clientPhone: '+91 98450 77812',
+          amount: 240000,
+          stage: 'Closed Won',
+          probability: 100,
+          expectedCloseDate: new Date(Date.now() - 2 * 24 * 60 * 60 * 1000),
+          assignedTo: adminUser._id,
+          notes: 'Annual contract signed and onboarded.',
+        },
+      ]);
+      console.log('[Demo Sandbox] Seeded baseline CRM leads, deals, and customer records.');
+    }
   } catch (err) {
     console.error('[Demo Sandbox Error] ensureDemoBaselineData failed:', err.message);
   }

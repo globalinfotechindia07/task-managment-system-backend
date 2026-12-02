@@ -5,9 +5,69 @@ const AttendancePolicy = require('../models/AttendancePolicy');
 const Notification = require('../models/Notification');
 const SiteContent = require('../models/SiteContent');
 const jwt = require('jsonwebtoken');
-const crypto = require('crypto');
-const Razorpay = require('razorpay');
 const Transaction = require('../models/Transaction');
+const {
+  resolveGatewaySettings,
+  pickCheckoutGateway,
+  createRazorpayOrder,
+  verifyRazorpaySignature,
+  createCashfreeOrder,
+  verifyCashfreeOrder,
+} = require('../utils/paymentGatewayService');
+
+/**
+ * Shared payment verification helper for Razorpay & Cashfree across onboarding, add-ons, and upgrades.
+ */
+const verifyGatewayPayment = async ({
+  paymentGateway = 'Razorpay',
+  orderId,
+  paymentId,
+  signature,
+}) => {
+  const siteContent = await SiteContent.findOne();
+  const resolved = resolveGatewaySettings(siteContent);
+  const gwLower = String(paymentGateway || '').toLowerCase();
+
+  if (gwLower === 'cashfree' && orderId && !String(orderId).startsWith('sandbox_') && !String(orderId).startsWith('order_')) {
+    if (!resolved.cashfree.enabled || !resolved.cashfree.configured) {
+      return { ok: false, message: 'Cashfree gateway is not configured or enabled.' };
+    }
+    const cfCheck = await verifyCashfreeOrder({
+      appId: resolved.cashfree.appId,
+      secretKey: resolved.cashfree.secretKey,
+      mode: resolved.cashfree.mode,
+      orderId,
+    });
+    if (!cfCheck.paid) {
+      return { ok: false, message: cfCheck.message || 'Cashfree payment could not be verified as PAID.' };
+    }
+    return {
+      ok: true,
+      gateway: 'Cashfree',
+      orderId,
+      paymentId: cfCheck.paymentId || paymentId || orderId,
+    };
+  }
+
+  if (gwLower === 'razorpay' && signature && orderId && paymentId) {
+    const valid = verifyRazorpaySignature({
+      keySecret: resolved.razorpay.keySecret,
+      orderId,
+      paymentId,
+      signature,
+    });
+    if (!valid) {
+      return { ok: false, message: 'Invalid Razorpay signature. Payment verification failed.' };
+    }
+  }
+
+  return {
+    ok: true,
+    gateway: paymentGateway || 'Razorpay',
+    orderId: orderId || '',
+    paymentId: paymentId || '',
+  };
+};
 
 // @desc    Get all companies / offices with stats & subscription
 // @route   GET /api/companies
@@ -348,6 +408,8 @@ const publicOnboardOffice = async (req, res) => {
       adminPassword,
       adminDesignation,
       planId,
+      paymentGateway,
+      cashfreeOrderId,
       razorpayOrderId,
       razorpayPaymentId,
       razorpaySignature
@@ -386,21 +448,23 @@ const publicOnboardOffice = async (req, res) => {
       return res.status(404).json({ message: 'Selected subscription plan not found.' });
     }
 
-    // Optional Razorpay signature verification if provided
-    if (razorpaySignature && razorpayOrderId && razorpayPaymentId) {
-      const siteContent = await SiteContent.findOne();
-      const secret = siteContent?.paymentGateway?.razorpayKeySecret || process.env.RAZORPAY_KEY_SECRET;
-      if (secret) {
-        const expectedSignature = crypto
-          .createHmac('sha256', secret)
-          .update(`${razorpayOrderId}|${razorpayPaymentId}`)
-          .digest('hex');
+    const effectiveGateway = paymentGateway || (cashfreeOrderId ? 'Cashfree' : razorpayPaymentId ? 'Razorpay' : 'Direct Checkout');
+    const incomingOrderId = cashfreeOrderId || razorpayOrderId || '';
 
-        if (expectedSignature !== razorpaySignature) {
-          return res.status(400).json({ message: 'Invalid payment signature. Payment verification failed.' });
-        }
-      }
+    const verification = await verifyGatewayPayment({
+      paymentGateway: effectiveGateway,
+      orderId: incomingOrderId,
+      paymentId: razorpayPaymentId,
+      signature: razorpaySignature,
+    });
+    if (!verification.ok) {
+      return res.status(400).json({ message: verification.message });
     }
+
+    const finalGatewayName = verification.gateway || effectiveGateway;
+    const finalPaymentId =
+      verification.paymentId || razorpayPaymentId || `pay_onboard_${Date.now()}`;
+    const finalOrderId = verification.orderId || incomingOrderId || `order_${Date.now()}`;
 
     const validityDays = plan.durationDays || (plan.billingCycle === 'yearly' ? 365 : 30);
 
@@ -426,10 +490,10 @@ const publicOnboardOffice = async (req, res) => {
       phone: phone || '',
       subscription: subscriptionData,
       paymentDetails: {
-        orderId: razorpayOrderId || '',
-        paymentId: razorpayPaymentId || `pay_onboard_${Date.now()}`,
+        orderId: finalOrderId,
+        paymentId: finalPaymentId,
         amount: plan.price,
-        method: razorpayPaymentId ? 'Razorpay' : 'Direct Checkout',
+        method: finalGatewayName,
         paidAt: new Date()
       },
       status: 'Active'
@@ -501,9 +565,9 @@ const publicOnboardOffice = async (req, res) => {
       gstAmount,
       amount: totalAmount,
       currency: 'INR',
-      paymentGateway: 'Razorpay',
-      paymentId: razorpayPaymentId || `pay_onboard_${Date.now()}`,
-      orderId: razorpayOrderId || `order_${Date.now()}`,
+      paymentGateway: finalGatewayName,
+      paymentId: finalPaymentId,
+      orderId: finalOrderId,
       status: 'Success',
       startDate: subscriptionData.startDate,
       endDate: subscriptionData.endDate,
@@ -722,7 +786,7 @@ const createCheckoutOrder = async (req, res) => {
       return res.status(400).json({ message: 'User does not belong to any registered company.' });
     }
 
-    const { type, seatsCount, newPlanId } = req.body;
+    const { type, seatsCount, newPlanId, gateway } = req.body;
     const company = await Company.findById(companyId).populate('subscription.plan');
     if (!company) {
       return res.status(404).json({ message: 'Company not found' });
@@ -785,23 +849,64 @@ const createCheckoutOrder = async (req, res) => {
     const gstAmount = Math.round(basePrice * 0.18);
     const totalAmount = basePrice + gstAmount;
 
-    // Check Razorpay configuration
+    // Check Super Admin Payment Gateway configuration (Razorpay / Cashfree / Both)
     const content = await SiteContent.findOne();
-    const keyId = content?.paymentGateway?.razorpayKeyId || process.env.RAZORPAY_KEY_ID;
-    const keySecret = content?.paymentGateway?.razorpayKeySecret || process.env.RAZORPAY_KEY_SECRET;
-    const isGatewayEnabled = content?.paymentGateway?.isEnabled ?? true;
+    const resolved = resolveGatewaySettings(content);
+    const chosenGateway = pickCheckoutGateway(resolved, gateway);
 
-    // If Razorpay keys are configured and gateway is enabled, create official Razorpay order
-    if (keyId && keySecret && isGatewayEnabled) {
+    const customerInfo = {
+      customerId: company._id.toString(),
+      name: company.name,
+      email: req.user.email || company.contactEmail,
+      phone: company.phone || req.user.phone || '',
+    };
+
+    if (chosenGateway === 'cashfree') {
       try {
-        const razorpayInstance = new Razorpay({
-          key_id: keyId,
-          key_secret: keySecret,
+        const cfOrder = await createCashfreeOrder({
+          appId: resolved.cashfree.appId,
+          secretKey: resolved.cashfree.secretKey,
+          mode: resolved.cashfree.mode,
+          orderId: `cf_${type.toLowerCase()}_${Date.now()}_${Math.floor(1000 + Math.random() * 9000)}`,
+          amountInINR: totalAmount,
+          currency: resolved.currency,
+          customerDetails: customerInfo,
+          orderNote: description,
         });
 
-        const rzpOrder = await razorpayInstance.orders.create({
-          amount: Math.round(totalAmount * 100), // amount in paise
-          currency: 'INR',
+        return res.status(200).json({
+          success: true,
+          mode: 'CASHFREE',
+          gateway: 'Cashfree',
+          availableGateways: resolved.availableGateways,
+          orderId: cfOrder.orderId,
+          paymentSessionId: cfOrder.paymentSessionId,
+          cashfreeMode: cfOrder.cashfreeMode,
+          amount: totalAmount,
+          currency: cfOrder.currency,
+          itemName,
+          description,
+          basePrice,
+          gstAmount,
+          totalAmount,
+          company: {
+            name: company.name,
+            email: customerInfo.email,
+            phone: customerInfo.phone,
+          },
+        });
+      } catch (cfErr) {
+        console.warn('Cashfree order creation failed, falling back to sandbox gateway:', cfErr.message);
+      }
+    }
+
+    if (chosenGateway === 'razorpay') {
+      try {
+        const rzpOrder = await createRazorpayOrder({
+          keyId: resolved.razorpay.keyId,
+          keySecret: resolved.razorpay.keySecret,
+          amountInINR: totalAmount,
+          currency: resolved.currency,
           receipt: `rcpt_${type.toLowerCase()}_${Date.now().toString().slice(-6)}`,
           notes: {
             companyId: company._id.toString(),
@@ -815,11 +920,13 @@ const createCheckoutOrder = async (req, res) => {
         return res.status(200).json({
           success: true,
           mode: 'RAZORPAY',
-          orderId: rzpOrder.id,
+          gateway: 'Razorpay',
+          availableGateways: resolved.availableGateways,
+          orderId: rzpOrder.orderId,
           amount: totalAmount,
-          amountPaise: rzpOrder.amount,
-          currency: 'INR',
-          keyId,
+          amountPaise: rzpOrder.amountPaise,
+          currency: rzpOrder.currency,
+          keyId: rzpOrder.keyId,
           itemName,
           description,
           basePrice,
@@ -827,8 +934,8 @@ const createCheckoutOrder = async (req, res) => {
           totalAmount,
           company: {
             name: company.name,
-            email: req.user.email || company.contactEmail,
-            phone: company.phone || req.user.phone || '',
+            email: customerInfo.email,
+            phone: customerInfo.phone,
           },
         });
       } catch (rzpErr) {
@@ -836,15 +943,17 @@ const createCheckoutOrder = async (req, res) => {
       }
     }
 
-    // Otherwise return sandbox / simulated order
+    // Fallback: Sandbox / simulated checkout when no live gateway keys configured or gateway disabled
     const simulatedOrderId = `order_${type.toLowerCase()}_${Date.now()}_${Math.floor(1000 + Math.random() * 9000)}`;
     return res.status(200).json({
       success: true,
       mode: 'SANDBOX',
+      gateway: chosenGateway ? (chosenGateway === 'cashfree' ? 'Cashfree' : 'Razorpay') : 'Sandbox',
+      availableGateways: resolved.availableGateways,
       orderId: simulatedOrderId,
       amount: totalAmount,
-      currency: 'INR',
-      keyId: keyId || 'rzp_test_sandbox_mode',
+      currency: resolved.currency,
+      keyId: resolved.razorpay.keyId || 'rzp_test_sandbox_mode',
       itemName,
       description,
       basePrice,
@@ -852,8 +961,8 @@ const createCheckoutOrder = async (req, res) => {
       totalAmount,
       company: {
         name: company.name,
-        email: req.user.email || company.contactEmail,
-        phone: company.phone || req.user.phone || '',
+        email: customerInfo.email,
+        phone: customerInfo.phone,
       },
     });
   } catch (error) {
@@ -877,6 +986,7 @@ const purchaseExtraUsers = async (req, res) => {
       paymentMethod = 'Razorpay',
       paymentId,
       orderId,
+      razorpaySignature,
       paymentGateway = 'Razorpay',
     } = req.body;
     const seats = parseInt(seatsCount, 10);
@@ -921,9 +1031,22 @@ const purchaseExtraUsers = async (req, res) => {
     const txCount = await Transaction.countDocuments();
     const invoiceNumber = `INV-${company.companyCode || 'ACME'}-ADDON-${1000 + txCount}`;
 
-    const finalPaymentId = paymentId || `pay_addon_${Date.now()}_${Math.floor(1000 + Math.random() * 9000)}`;
-    const finalOrderId = orderId || `order_addon_${Date.now()}_${Math.floor(1000 + Math.random() * 9000)}`;
-    const finalGateway = paymentGateway || paymentMethod || 'Razorpay';
+    const requestedGateway = paymentGateway || paymentMethod || 'Razorpay';
+    const verification = await verifyGatewayPayment({
+      paymentGateway: requestedGateway,
+      orderId,
+      paymentId,
+      signature: razorpaySignature,
+    });
+    if (!verification.ok) {
+      return res.status(400).json({ message: verification.message });
+    }
+
+    const finalPaymentId =
+      verification.paymentId || paymentId || `pay_addon_${Date.now()}_${Math.floor(1000 + Math.random() * 9000)}`;
+    const finalOrderId =
+      verification.orderId || orderId || `order_addon_${Date.now()}_${Math.floor(1000 + Math.random() * 9000)}`;
+    const finalGateway = verification.gateway || requestedGateway;
 
     // Create transaction record
     const transaction = await Transaction.create({
@@ -1013,6 +1136,7 @@ const upgradeCompanyPlan = async (req, res) => {
       paymentMethod = 'Razorpay',
       paymentId,
       orderId,
+      razorpaySignature,
       paymentGateway = 'Razorpay',
     } = req.body;
     if (!newPlanId) {
@@ -1049,9 +1173,22 @@ const upgradeCompanyPlan = async (req, res) => {
     const startDate = new Date();
     const endDate = new Date(Date.now() + durationDays * 24 * 60 * 60 * 1000);
 
-    const finalPaymentId = paymentId || `pay_upg_${Date.now()}_${Math.floor(1000 + Math.random() * 9000)}`;
-    const finalOrderId = orderId || `order_upg_${Date.now()}_${Math.floor(1000 + Math.random() * 9000)}`;
-    const finalGateway = paymentGateway || paymentMethod || 'Razorpay';
+    const requestedGateway = paymentGateway || paymentMethod || 'Razorpay';
+    const verification = await verifyGatewayPayment({
+      paymentGateway: requestedGateway,
+      orderId,
+      paymentId,
+      signature: razorpaySignature,
+    });
+    if (!verification.ok) {
+      return res.status(400).json({ message: verification.message });
+    }
+
+    const finalPaymentId =
+      verification.paymentId || paymentId || `pay_upg_${Date.now()}_${Math.floor(1000 + Math.random() * 9000)}`;
+    const finalOrderId =
+      verification.orderId || orderId || `order_upg_${Date.now()}_${Math.floor(1000 + Math.random() * 9000)}`;
+    const finalGateway = verification.gateway || requestedGateway;
 
     // Create transaction record
     const transaction = await Transaction.create({

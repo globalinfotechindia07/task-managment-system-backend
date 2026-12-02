@@ -1,6 +1,6 @@
 const express = require('express');
 const router = express.Router();
-const { getNotifications, markAsRead, markAllAsRead } = require('../controllers/notificationController');
+const { getNotifications, markAsRead, markAllAsRead, markModuleAsRead } = require('../controllers/notificationController');
 const { protect } = require('../middleware/authMiddleware');
 
 router.route('/')
@@ -8,6 +8,9 @@ router.route('/')
 
 router.route('/read-all')
   .put(protect, markAllAsRead);
+
+router.route('/mark-module-read')
+  .put(protect, markModuleAsRead);
 
 router.route('/:id/read')
   .put(protect, markAsRead);

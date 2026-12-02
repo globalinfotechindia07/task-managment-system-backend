@@ -279,35 +279,11 @@ const ALL_SUBMENUS = [
   // 3. E-Agreements Hub
   {
     id: 'e_agreements_dashboard',
-    name: 'Agreements Overview',
+    name: 'Agreement Studio & Contracts',
     path: '/admin/e-agreements',
     category: 'E-Agreements',
-    description: 'Agreement metrics, recent documents, and rapid generation hub',
-    defaultRoles: ['Admin', 'HR Manager', 'Team Head', 'Accountant']
-  },
-  {
-    id: 'e_agreements_templates',
-    name: 'Templates & Designer',
-    path: '/admin/e-agreements/templates',
-    category: 'E-Agreements',
-    description: 'Design multi-page agreement templates with dynamic variables',
+    description: 'Create agreements with company letterhead, place 2 signature coordinates, sign & send to employees',
     defaultRoles: ['Admin', 'HR Manager']
-  },
-  {
-    id: 'e_agreements_generated',
-    name: 'All Generated Agreements',
-    path: '/admin/e-agreements/list',
-    category: 'E-Agreements',
-    description: 'Track signed documents, verification status, and PDF downloads',
-    defaultRoles: ['Admin', 'HR Manager', 'Team Head', 'Accountant']
-  },
-  {
-    id: 'e_agreements_settings',
-    name: 'Gateway API Settings',
-    path: '/admin/e-agreements/settings',
-    category: 'E-Agreements',
-    description: 'Configure E-Agreement sandbox/production credentials & API keys',
-    defaultRoles: ['Admin']
   },
 
   // 3. Human Resources
@@ -459,6 +435,14 @@ const ALL_SUBMENUS = [
     path: '/my-documents',
     category: 'My Self-Service',
     description: 'Upload identification proofs and academic verification documents',
+    defaultRoles: ['Admin', 'HR Manager', 'Team Head', 'User', 'Accountant']
+  },
+  {
+    id: 'self_agreements',
+    name: 'My Agreements & Sign',
+    path: '/my-agreements',
+    category: 'My Self-Service',
+    description: 'Review agreements sent by Admin, sign once or raise an objection',
     defaultRoles: ['Admin', 'HR Manager', 'Team Head', 'User', 'Accountant']
   },
   {

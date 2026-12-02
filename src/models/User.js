@@ -73,6 +73,20 @@ const userSchema = mongoose.Schema({
     customPermissions: {
       type: mongoose.Schema.Types.Mixed,
       default: null
+    },
+    inactivationClearance: {
+      deactivatedAt: { type: Date, default: null },
+      deactivatedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+      reason: { type: String, default: '' },
+      clearanceStatus: {
+        type: String,
+        enum: ['', 'Cleared', 'Pending Recovery'],
+        default: '',
+      },
+      assetChecklistSnapshot: {
+        type: Array,
+        default: [],
+      },
     }
 }, { timestamps: true });
 
