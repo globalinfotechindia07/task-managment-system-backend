@@ -117,6 +117,15 @@ const DEFAULT_ROLES = {
       documents: { view: true, create: false, edit: false, delete: false },
       agreements: { view: true, create: true, edit: false, delete: false }
     }
+  },
+  'Ticket Solver': {
+    displayName: 'Ticket Solver / Support Agent',
+    description: 'Dedicated support agent restricted to solving and chatting on assigned tickets. Additional tasks/modules require Super Admin approval.',
+    isSystemRole: true,
+    permissions: ALL_MODULES.reduce((acc, mod) => {
+      acc[mod] = { ...NO_ACCESS };
+      return acc;
+    }, {})
   }
 };
 
@@ -130,6 +139,7 @@ const getRoleTemplateKey = (roleName) => {
   if (r === 'hr' || r === 'hr manager' || r.includes('human resources')) return 'HR Manager';
   if (r === 'team head' || r === 'team lead' || r.includes('project lead') || r.includes('team lead')) return 'Team Head';
   if (r === 'accountant' || r.includes('finance')) return 'Accountant';
+  if (r === 'ticket solver' || r.includes('ticket solver') || r === 'support agent') return 'Ticket Solver';
   if (r === 'user' || r === 'employee' || r === 'staff') return 'User';
   return roleName;
 };
@@ -475,7 +485,7 @@ const ALL_SUBMENUS = [
     path: '/admin/profile',
     category: 'My Self-Service',
     description: 'Manage personal profile, avatar, and contact details',
-    defaultRoles: ['Admin', 'HR Manager', 'Team Head', 'User', 'Accountant']
+    defaultRoles: ['Admin', 'HR Manager', 'Team Head', 'User', 'Accountant', 'Ticket Solver']
   },
 
   // 7. System Admin
@@ -572,12 +582,20 @@ const ALL_SUBMENUS = [
 
   // 9. Help & Support
   {
+    id: 'ticket_solver_dashboard',
+    name: 'Ticket Solver Desk & Access',
+    path: '/ticket-solver',
+    category: 'Help & Support',
+    description: 'Assigned ticket overview and Super Admin extra module access requests',
+    defaultRoles: ['Ticket Solver']
+  },
+  {
     id: 'support_company',
     name: 'Company Support',
     path: '/company-support',
     category: 'Help & Support',
     description: 'Internal ticket desk for HR, payroll, and asset inquiries',
-    defaultRoles: ['Admin', 'HR Manager', 'Team Head', 'User', 'Accountant']
+    defaultRoles: ['Admin', 'HR Manager', 'Team Head', 'User', 'Accountant', 'Ticket Solver']
   },
   {
     id: 'support_software',
@@ -585,7 +603,7 @@ const ALL_SUBMENUS = [
     path: '/software-support',
     category: 'Help & Support',
     description: 'Report ERP bugs or technical glitches to development support',
-    defaultRoles: ['Admin', 'HR Manager', 'Team Head', 'User', 'Accountant']
+    defaultRoles: ['Admin', 'HR Manager', 'Team Head', 'User', 'Accountant', 'Ticket Solver']
   },
   {
     id: 'support_system',
@@ -593,6 +611,14 @@ const ALL_SUBMENUS = [
     path: '/support-tickets',
     category: 'Help & Support',
     description: 'Platform infrastructure and server status tickets',
+    defaultRoles: ['Admin', 'HR Manager', 'Team Head', 'User', 'Accountant']
+  },
+  {
+    id: 'gov_updates',
+    name: 'Government Rules & Compliance',
+    path: '/government-updates',
+    category: 'Help & Support',
+    description: 'Module-wise government circulars, statutory advisories, and compliance rules',
     defaultRoles: ['Admin', 'HR Manager', 'Team Head', 'User', 'Accountant']
   }
 ];
@@ -668,11 +694,26 @@ const getUserPermissions = async (user) => {
   // Deep clone to avoid mutating schema/static references
   const resolved = JSON.parse(JSON.stringify(permissions));
 
-  // Ensure projects view is enabled for all company staff so project dropdowns load smoothly
-  if (!resolved.projects) {
-    resolved.projects = { view: true, create: false, edit: false, delete: false };
-  } else {
-    resolved.projects.view = true;
+  // Ensure projects view is enabled for standard company staff so project dropdowns load smoothly
+  // Keep Ticket Solver strictly locked out of non-ticket modules unless Super Admin grants it
+  if (templateKey !== 'Ticket Solver') {
+    if (!resolved.projects) {
+      resolved.projects = { view: true, create: false, edit: false, delete: false };
+    } else {
+      resolved.projects.view = true;
+    }
+  }
+
+  // Merge user.customPermissions.modules overrides (e.g., Super Admin approved module requests)
+  if (user.customPermissions && user.customPermissions.modules && typeof user.customPermissions.modules === 'object') {
+    Object.entries(user.customPermissions.modules).forEach(([modKey, actions]) => {
+      if (actions && typeof actions === 'object') {
+        resolved[modKey] = {
+          ...(resolved[modKey] || { ...NO_ACCESS }),
+          ...actions,
+        };
+      }
+    });
   }
 
   // 5. Construct granular submenus permissions

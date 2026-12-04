@@ -101,6 +101,7 @@ const getUserProfile = async (req, res) => {
       role: user.role,
       designation: user.designation,
       phone: user.phone,
+      company: user.company,
       profilePicture: user.profilePicture,
       requiresPasswordChange: user.requiresPasswordChange,
       permissions,

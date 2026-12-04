@@ -452,10 +452,37 @@ const updateUserPermissionsHandler = async (req, res) => {
 
     const { submenus, customModules } = req.body;
 
+    // Ticket Solver accounts can only unlock extra non-ticket tasks/modules via Super Admin approval
+    const isTargetTicketSolver = ['ticket solver', 'support agent'].includes(
+      (user.role || '').trim().toLowerCase()
+    );
+    const BASE_TICKET_SUBMENUS = new Set([
+      'ticket_solver_dashboard',
+      'support_company',
+      'support_software',
+      'self_profile',
+    ]);
+
+    if (isTargetTicketSolver && req.user.role !== 'Super Admin') {
+      const requestedNonTicketUnlock = Object.entries(submenus || {}).some(([subId, enabled]) => {
+        if (!enabled) return false;
+        if (BASE_TICKET_SUBMENUS.has(subId)) return false;
+        // Allow preserving already Super-Admin-approved submenus, block granting new ones
+        return !user.customPermissions?.submenus?.[subId];
+      });
+      if (requestedNonTicketUnlock) {
+        return res.status(403).json({
+          message:
+            'Additional task or module permissions for Ticket Solver users require Super Admin approval.',
+        });
+      }
+    }
+
     user.customPermissions = {
       ...(user.customPermissions || {}),
       submenus: submenus || {},
-      customModules: customModules || {},
+      ...(customModules ? { modules: customModules } : {}),
+      customModules: customModules || user.customPermissions?.customModules || {},
     };
 
     user.markModified('customPermissions');

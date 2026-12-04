@@ -57,14 +57,44 @@ const renderAgreementHtmlContent = (rawHtml, employeeUser, companyDoc) => {
   return html;
 };
 
-// @desc    Get company employees list for Admin to select recipient
+// @desc    Get company employees list for Admin / Super Admin to select recipient
 // @route   GET /api/agreements/employees
-// @access  Private (Admin / Agreement Creators)
+// @access  Private (Admin / Super Admin / Agreement Creators)
 const getAgreementEmployees = async (req, res) => {
   try {
+    const isSuperAdmin = req.user?.role === 'Super Admin';
+
+    if (isSuperAdmin) {
+      const userFilter = { role: { $ne: 'Super Admin' }, status: { $ne: 'Inactive' } };
+      if (req.query.companyId && req.query.companyId !== 'all') {
+        userFilter.company = req.query.companyId;
+      }
+
+      const [users, companies] = await Promise.all([
+        User.find(userFilter)
+          .select('name email phone role designation department employeeId avatar company')
+          .populate('company', 'name companyCode letterhead')
+          .sort({ name: 1 })
+          .lean(),
+        Company.find({ status: { $ne: 'Suspended' } })
+          .select('name companyCode letterhead')
+          .sort({ name: 1 })
+          .lean(),
+      ]);
+
+      return res.json({
+        success: true,
+        isSuperAdmin: true,
+        data: users,
+        companies,
+        companyLetterhead: '',
+        companyName: 'Platform Super Admin',
+      });
+    }
+
     const companyId = getCompanyId(req);
     const [users, company] = await Promise.all([
-      User.find({ company: companyId, isActive: { $ne: false } })
+      User.find({ company: companyId, status: { $ne: 'Inactive' } })
         .select('name email phone role designation department employeeId avatar')
         .sort({ name: 1 })
         .lean(),
@@ -105,10 +135,12 @@ const uploadAgreementLetterhead = async (req, res) => {
 
     // Optionally save as company default letterhead if saveAsCompanyDefault is passed
     if (req.body.saveAsCompanyDefault === 'true') {
-      const companyId = getCompanyId(req);
-      await Company.findByIdAndUpdate(companyId, {
-        'letterhead.url': fileUrl,
-      });
+      const companyId = req.body.companyId || getCompanyId(req);
+      if (companyId) {
+        await Company.findByIdAndUpdate(companyId, {
+          'letterhead.url': fileUrl,
+        });
+      }
     }
 
     res.json({
@@ -121,16 +153,24 @@ const uploadAgreementLetterhead = async (req, res) => {
   }
 };
 
-// @desc    Get all agreements (Admin sees all company agreements; Employee sees ONLY agreements sent to them)
+// @desc    Get all agreements (Super Admin sees platform/company agreements; Admin sees company agreements; Employee sees ONLY agreements sent to them)
 // @route   GET /api/agreements
 // @access  Private
 const getAgreements = async (req, res) => {
   try {
+    const isSuperAdmin = req.user?.role === 'Super Admin';
     const companyId = getCompanyId(req);
-    const { status, employeeId, search, scope } = req.query;
+    const { status, employeeId, search, scope, companyFilter } = req.query;
     const adminAccess = isAgreementAdmin(req.user);
 
-    const query = { company: companyId };
+    const query = {};
+    if (isSuperAdmin) {
+      if (companyFilter && companyFilter !== 'all') {
+        query.company = companyFilter;
+      }
+    } else {
+      query.company = companyId;
+    }
 
     if (!adminAccess || scope === 'mine') {
       query.employee = req.user._id;
@@ -162,6 +202,7 @@ const getAgreements = async (req, res) => {
     }
 
     const agreements = await Agreement.find(query)
+      .populate('company', 'name companyCode')
       .populate('employee', 'name email role designation department employeeId avatar')
       .populate('createdBy', 'name email role')
       .sort({ updatedAt: -1, createdAt: -1 })
@@ -207,11 +248,14 @@ const getMyAgreements = async (req, res) => {
 // @access  Private
 const getAgreementById = async (req, res) => {
   try {
+    const isSuperAdmin = req.user?.role === 'Super Admin';
     const companyId = getCompanyId(req);
-    const agreement = await Agreement.findOne({
-      _id: req.params.id,
-      company: companyId,
-    })
+    const findQuery = isSuperAdmin
+      ? { _id: req.params.id }
+      : { _id: req.params.id, company: companyId };
+
+    const agreement = await Agreement.findOne(findQuery)
+      .populate('company', 'name companyCode')
       .populate('employee', 'name email role designation department employeeId avatar')
       .populate('createdBy', 'name email role');
 
@@ -232,9 +276,9 @@ const getAgreementById = async (req, res) => {
   }
 };
 
-// @desc    Create a new agreement (Admin sets letterhead, content, 2 signature coordinates, signs & sends)
+// @desc    Create a new agreement (Admin / Super Admin sets letterhead, content, 2 signature coordinates, signs & sends)
 // @route   POST /api/agreements
-// @access  Private (Admin / Agreement Creators only)
+// @access  Private (Admin / Super Admin / Agreement Creators only)
 const createAgreement = async (req, res) => {
   try {
     if (!isAgreementAdmin(req.user)) {
@@ -244,11 +288,13 @@ const createAgreement = async (req, res) => {
       });
     }
 
-    const companyId = getCompanyId(req);
+    const isSuperAdmin = req.user?.role === 'Super Admin';
+    let companyId = getCompanyId(req);
     const {
       title,
       content,
       employeeId,
+      companyId: bodyCompanyId,
       letterheadUrl = '',
       letterheadOpacity = 1,
       contentPaddingTop = 130,
@@ -265,17 +311,26 @@ const createAgreement = async (req, res) => {
     }
 
     if (!employeeId) {
-      return res.status(400).json({ success: false, message: 'Please select an employee for this agreement' });
+      return res.status(400).json({ success: false, message: 'Please select a recipient for this agreement' });
     }
 
-    const [targetEmployee, companyDoc] = await Promise.all([
-      User.findOne({ _id: employeeId, company: companyId }).select('name email role designation department employeeId'),
-      Company.findById(companyId).select('name letterhead'),
-    ]);
+    const targetEmployee = isSuperAdmin
+      ? await User.findById(employeeId).select('name email role designation department employeeId company')
+      : await User.findOne({ _id: employeeId, company: companyId }).select('name email role designation department employeeId company');
 
     if (!targetEmployee) {
-      return res.status(404).json({ success: false, message: 'Selected employee not found in company' });
+      return res.status(404).json({ success: false, message: 'Selected recipient not found' });
     }
+
+    if (isSuperAdmin) {
+      companyId = bodyCompanyId || targetEmployee.company;
+    }
+
+    if (!companyId) {
+      return res.status(400).json({ success: false, message: 'Recipient must belong to a company to associate agreement' });
+    }
+
+    const companyDoc = await Company.findById(companyId).select('name letterhead');
 
     if (action === 'send' && (!adminSignatureData || !adminSignatureData.trim())) {
       return res.status(400).json({
@@ -373,9 +428,9 @@ const createAgreement = async (req, res) => {
   }
 };
 
-// @desc    Update agreement (Admin ONLY; blocked if already signed by employee)
+// @desc    Update agreement (Admin / Super Admin ONLY; blocked if already signed)
 // @route   PUT /api/agreements/:id
-// @access  Private (Admin / Agreement Creators only)
+// @access  Private (Admin / Super Admin / Agreement Creators only)
 const updateAgreement = async (req, res) => {
   try {
     if (!isAgreementAdmin(req.user)) {
@@ -385,11 +440,21 @@ const updateAgreement = async (req, res) => {
       });
     }
 
+    const isSuperAdmin = req.user?.role === 'Super Admin';
     const companyId = getCompanyId(req);
-    const agreement = await Agreement.findOne({ _id: req.params.id, company: companyId });
+    const agreement = await Agreement.findOne(
+      isSuperAdmin ? { _id: req.params.id } : { _id: req.params.id, company: companyId }
+    ).populate('createdBy', 'role');
 
     if (!agreement) {
       return res.status(404).json({ success: false, message: 'Agreement not found' });
+    }
+
+    if (!isSuperAdmin && agreement.createdBy?.role === 'Super Admin') {
+      return res.status(403).json({
+        success: false,
+        message: 'Platform agreements sent by Super Admin cannot be modified. You may sign or raise an objection instead.',
+      });
     }
 
     if (agreement.status === 'Signed' || agreement.employeeSignature?.isLocked) {
@@ -398,6 +463,8 @@ const updateAgreement = async (req, res) => {
         message: 'Agreement has already been signed by the employee and is permanently locked.',
       });
     }
+
+    const resolvedCompanyId = agreement.company;
 
     const {
       title,
@@ -417,22 +484,27 @@ const updateAgreement = async (req, res) => {
 
     let targetEmployee = null;
     if (employeeId && String(employeeId) !== String(agreement.employee)) {
-      targetEmployee = await User.findOne({ _id: employeeId, company: companyId }).select(
-        'name email role designation department employeeId'
-      );
+      targetEmployee = isSuperAdmin
+        ? await User.findById(employeeId).select('name email role designation department employeeId company')
+        : await User.findOne({ _id: employeeId, company: resolvedCompanyId }).select(
+            'name email role designation department employeeId company'
+          );
       if (!targetEmployee) {
-        return res.status(404).json({ success: false, message: 'Selected employee not found' });
+        return res.status(404).json({ success: false, message: 'Selected recipient not found' });
       }
       agreement.employee = targetEmployee._id;
       agreement.employeeName = targetEmployee.name;
       agreement.employeeEmail = targetEmployee.email;
+      if (isSuperAdmin && targetEmployee.company) {
+        agreement.company = targetEmployee.company;
+      }
     } else {
       targetEmployee = await User.findById(agreement.employee).select(
         'name email role designation department employeeId'
       );
     }
 
-    const companyDoc = await Company.findById(companyId).select('name');
+    const companyDoc = await Company.findById(agreement.company).select('name');
 
     if (title !== undefined) agreement.title = title.trim();
     if (content !== undefined) {
@@ -489,7 +561,7 @@ const updateAgreement = async (req, res) => {
     if (action === 'send') {
       await notifyUser({
         userId: agreement.employee,
-        companyId,
+        companyId: agreement.company,
         title: `Agreement Ready for Signature: ${agreement.title}`,
         message: adminReply
           ? `${req.user.name} resolved your objection and re-sent "${agreement.title}" for your one-time signature.`
@@ -515,20 +587,30 @@ const updateAgreement = async (req, res) => {
   }
 };
 
-// @desc    Delete agreement (Admin ONLY; signed agreements cannot be deleted)
+// @desc    Delete agreement (Admin / Super Admin ONLY; signed agreements cannot be deleted)
 // @route   DELETE /api/agreements/:id
-// @access  Private (Admin / Agreement Creators only)
+// @access  Private (Admin / Super Admin / Agreement Creators only)
 const deleteAgreement = async (req, res) => {
   try {
     if (!isAgreementAdmin(req.user)) {
       return res.status(403).json({ success: false, message: 'Only Admins can delete agreements.' });
     }
 
+    const isSuperAdmin = req.user?.role === 'Super Admin';
     const companyId = getCompanyId(req);
-    const agreement = await Agreement.findOne({ _id: req.params.id, company: companyId });
+    const agreement = await Agreement.findOne(
+      isSuperAdmin ? { _id: req.params.id } : { _id: req.params.id, company: companyId }
+    ).populate('createdBy', 'role');
 
     if (!agreement) {
       return res.status(404).json({ success: false, message: 'Agreement not found' });
+    }
+
+    if (!isSuperAdmin && agreement.createdBy?.role === 'Super Admin') {
+      return res.status(403).json({
+        success: false,
+        message: 'Platform agreements sent by Super Admin cannot be deleted by Company Admin.',
+      });
     }
 
     if (agreement.status === 'Signed' || agreement.employeeSignature?.isLocked) {

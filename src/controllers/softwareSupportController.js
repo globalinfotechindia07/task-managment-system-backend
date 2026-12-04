@@ -16,6 +16,11 @@ const getUserCompanyId = (user) => {
   return user.company?._id || user.company;
 };
 
+const isTicketSolverUser = (user) => {
+  const r = (user?.role || '').trim().toLowerCase();
+  return r === 'ticket solver' || r === 'support agent';
+};
+
 // ============================================================
 // 1. THIRD-PARTY API AUTHENTICATION MIDDLEWARE
 // ============================================================
@@ -474,10 +479,18 @@ const getSoftwareApps = async (req, res) => {
       activeMap[ac._id.toString()] = ac.count;
     });
 
-    const appsWithCounts = apps.map((app) => ({
-      ...app.toObject(),
-      activeTickets: activeMap[app._id.toString()] || 0,
-    }));
+    const solverOnly = isTicketSolverUser(req.user);
+    const appsWithCounts = apps.map((app) => {
+      const obj = {
+        ...app.toObject(),
+        activeTickets: activeMap[app._id.toString()] || 0,
+      };
+      if (solverOnly) {
+        delete obj.apiKey;
+        delete obj.webhookUrl;
+      }
+      return obj;
+    });
 
     res.json({ success: true, apps: appsWithCounts });
   } catch (error) {
@@ -491,6 +504,9 @@ const getSoftwareApps = async (req, res) => {
 // @access  Private (Admin / Manager)
 const createSoftwareApp = async (req, res) => {
   try {
+    if (isTicketSolverUser(req.user)) {
+      return res.status(403).json({ message: 'Ticket Solver accounts cannot register or manage software apps.' });
+    }
     const { name, softwareId, description, category, platform, assignedLead, webhookUrl } = req.body;
     const companyId = getUserCompanyId(req.user);
 
@@ -541,6 +557,9 @@ const createSoftwareApp = async (req, res) => {
 // @access  Private
 const updateSoftwareApp = async (req, res) => {
   try {
+    if (isTicketSolverUser(req.user)) {
+      return res.status(403).json({ message: 'Ticket Solver accounts cannot update software settings.' });
+    }
     const { name, description, category, platform, assignedLead, webhookUrl, status } = req.body;
     const companyId = getUserCompanyId(req.user);
 
@@ -580,6 +599,9 @@ const updateSoftwareApp = async (req, res) => {
 // @access  Private
 const regenerateSoftwareApiKey = async (req, res) => {
   try {
+    if (isTicketSolverUser(req.user)) {
+      return res.status(403).json({ message: 'Ticket Solver accounts cannot regenerate API keys.' });
+    }
     const companyId = getUserCompanyId(req.user);
     const app = await SoftwareApp.findOne({ _id: req.params.id, company: companyId });
     if (!app) {
@@ -605,6 +627,9 @@ const regenerateSoftwareApiKey = async (req, res) => {
 // @access  Private
 const deleteSoftwareApp = async (req, res) => {
   try {
+    if (isTicketSolverUser(req.user)) {
+      return res.status(403).json({ message: 'Ticket Solver accounts cannot delete software apps.' });
+    }
     const companyId = getUserCompanyId(req.user);
     const app = await SoftwareApp.findOne({ _id: req.params.id, company: companyId });
     if (!app) {
@@ -639,6 +664,11 @@ const getSoftwareTickets = async (req, res) => {
     const { softwareId, status, priority, category, search, page = 1, limit = 30 } = req.query;
 
     const query = { company: companyId };
+
+    // Ticket Solvers can ONLY see software tickets assigned to them
+    if (isTicketSolverUser(req.user)) {
+      query.assignedTo = req.user._id;
+    }
 
     if (softwareId && softwareId !== 'ALL') {
       query.softwareId = softwareId.toUpperCase().trim();
@@ -705,6 +735,15 @@ const getSoftwareTicketById = async (req, res) => {
       return res.status(404).json({ message: 'Software ticket not found' });
     }
 
+    if (
+      isTicketSolverUser(req.user) &&
+      String(ticket.assignedTo?._id || ticket.assignedTo || '') !== String(req.user._id)
+    ) {
+      return res.status(403).json({
+        message: 'Access Denied: You can only view and solve software tickets assigned to you.',
+      });
+    }
+
     res.json({ success: true, ticket });
   } catch (error) {
     console.error('Error fetching software ticket detail:', error);
@@ -723,6 +762,15 @@ const updateSoftwareTicketStatus = async (req, res) => {
     const ticket = await SoftwareTicket.findOne({ _id: req.params.id, company: companyId }).populate('software');
     if (!ticket) {
       return res.status(404).json({ message: 'Ticket not found' });
+    }
+
+    if (
+      isTicketSolverUser(req.user) &&
+      String(ticket.assignedTo || '') !== String(req.user._id)
+    ) {
+      return res.status(403).json({
+        message: 'Access Denied: You can only update the status of tickets assigned to you.',
+      });
     }
 
     const oldStatus = ticket.status;
@@ -804,6 +852,9 @@ const updateSoftwareTicketStatus = async (req, res) => {
 // @access  Private
 const assignSoftwareTicket = async (req, res) => {
   try {
+    if (isTicketSolverUser(req.user)) {
+      return res.status(403).json({ message: 'Ticket Solver accounts cannot reassign software tickets.' });
+    }
     const { assignedTo } = req.body;
     const companyId = getUserCompanyId(req.user);
 
@@ -864,6 +915,15 @@ const addSoftwareTicketAgentMessage = async (req, res) => {
       return res.status(404).json({ message: 'Ticket not found' });
     }
 
+    if (
+      isTicketSolverUser(req.user) &&
+      String(ticket.assignedTo || '') !== String(req.user._id)
+    ) {
+      return res.status(403).json({
+        message: 'Access Denied: You can only chat on software tickets assigned to you.',
+      });
+    }
+
     const newMessage = {
       senderType: 'agent',
       senderName: req.user.name,
@@ -920,7 +980,10 @@ const addSoftwareTicketAgentMessage = async (req, res) => {
 const getSoftwareSupportStats = async (req, res) => {
   try {
     const companyId = getUserCompanyId(req.user);
-    const baseQuery = { company: companyId };
+    const appBaseQuery = { company: companyId };
+    const baseQuery = isTicketSolverUser(req.user)
+      ? { company: companyId, assignedTo: req.user._id }
+      : { company: companyId };
 
     const [
       totalSoftwares,
@@ -931,7 +994,7 @@ const getSoftwareSupportStats = async (req, res) => {
       resolvedTickets,
       urgentTickets,
     ] = await Promise.all([
-      SoftwareApp.countDocuments({ ...baseQuery, status: { $ne: 'Deprecated' } }),
+      SoftwareApp.countDocuments({ ...appBaseQuery, status: { $ne: 'Deprecated' } }),
       SoftwareTicket.countDocuments(baseQuery),
       SoftwareTicket.countDocuments({ ...baseQuery, status: 'Open' }),
       SoftwareTicket.countDocuments({ ...baseQuery, status: 'In Progress' }),

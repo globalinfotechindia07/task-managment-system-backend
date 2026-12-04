@@ -58,6 +58,8 @@ app.use('/api/time-sessions', require('./routes/timeSessionRoutes'));
 app.use('/api/backup', require('./routes/backupRoutes'));
 app.use('/api/reports-center', require('./routes/reportExportRoutes'));
 app.use('/api/agreements', require('./routes/agreementRoutes'));
+app.use('/api/permission-requests', require('./routes/permissionRequestRoutes'));
+app.use('/api/government-updates', require('./routes/governmentUpdateRoutes'));
 
 // Serve static files for uploads
 app.use('/uploads', express.static(path.join(__dirname, '../uploads')));

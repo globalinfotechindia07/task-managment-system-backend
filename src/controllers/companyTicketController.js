@@ -14,11 +14,21 @@ const getUserCompanyId = (user) => {
   return user.company?._id || user.company;
 };
 
+const isTicketSolverUser = (user) => {
+  const r = (user?.role || '').trim().toLowerCase();
+  return r === 'ticket solver' || r === 'support agent';
+};
+
 // @desc    Raise a new internal company ticket
 // @route   POST /api/company-tickets
 // @access  Private (All authenticated company users)
 const createCompanyTicket = async (req, res) => {
   try {
+    if (isTicketSolverUser(req.user)) {
+      return res.status(403).json({
+        message: 'Ticket Solver accounts can only solve and reply to tickets assigned to them.',
+      });
+    }
     const { subject, category, priority, description, assignedTo, attachments } = req.body;
 
     if (!subject || !description) {
@@ -132,7 +142,7 @@ const createCompanyTicket = async (req, res) => {
               <p style="white-space: pre-wrap; color: #334155;">${description.trim()}</p>
             </div>
           </div>`,
-          { companyId: targetCompanyId }
+          { companyId }
         ).catch(() => {});
       }
     }
@@ -185,8 +195,10 @@ const getCompanyTickets = async (req, res) => {
 
     const query = { company: companyId };
 
-    // View filter
-    if (view === 'my') {
+    // Ticket Solvers can ONLY see tickets assigned to them
+    if (isTicketSolverUser(req.user)) {
+      query.assignedTo = req.user._id;
+    } else if (view === 'my') {
       query.creator = req.user._id;
     } else if (view === 'assigned') {
       query.assignedTo = req.user._id;
@@ -254,7 +266,9 @@ const getCompanyTicketStats = async (req, res) => {
       return res.status(400).json({ message: 'User must belong to a company' });
     }
 
-    const baseQuery = { company: companyId };
+    const baseQuery = isTicketSolverUser(req.user)
+      ? { company: companyId, assignedTo: req.user._id }
+      : { company: companyId };
 
     const [
       total,
@@ -348,6 +362,15 @@ const getCompanyTicketById = async (req, res) => {
       return res.status(404).json({ message: 'Internal ticket not found' });
     }
 
+    if (
+      isTicketSolverUser(req.user) &&
+      String(ticket.assignedTo?._id || ticket.assignedTo || '') !== String(req.user._id)
+    ) {
+      return res.status(403).json({
+        message: 'Access Denied: You can only view and solve tickets assigned to you.',
+      });
+    }
+
     res.json({
       success: true,
       ticket,
@@ -369,6 +392,15 @@ const updateCompanyTicketStatus = async (req, res) => {
     const ticket = await CompanyTicket.findOne({ _id: req.params.id, company: companyId });
     if (!ticket) {
       return res.status(404).json({ message: 'Ticket not found' });
+    }
+
+    if (
+      isTicketSolverUser(req.user) &&
+      String(ticket.assignedTo || '') !== String(req.user._id)
+    ) {
+      return res.status(403).json({
+        message: 'Access Denied: You can only update the status of tickets assigned to you.',
+      });
     }
 
     const oldStatus = ticket.status;
@@ -449,6 +481,11 @@ const updateCompanyTicketStatus = async (req, res) => {
 // @access  Private
 const reassignCompanyTicket = async (req, res) => {
   try {
+    if (isTicketSolverUser(req.user)) {
+      return res.status(403).json({
+        message: 'Ticket Solver accounts cannot reassign tickets.',
+      });
+    }
     const { assignedTo, notes } = req.body;
     const companyId = getUserCompanyId(req.user);
 
@@ -533,6 +570,15 @@ const addCompanyTicketMessage = async (req, res) => {
     const ticket = await CompanyTicket.findOne({ _id: req.params.id, company: companyId });
     if (!ticket) {
       return res.status(404).json({ message: 'Ticket not found' });
+    }
+
+    if (
+      isTicketSolverUser(req.user) &&
+      String(ticket.assignedTo || '') !== String(req.user._id)
+    ) {
+      return res.status(403).json({
+        message: 'Access Denied: You can only chat on tickets assigned to you.',
+      });
     }
 
     const newMessage = {
