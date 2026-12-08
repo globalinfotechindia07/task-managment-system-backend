@@ -31,6 +31,7 @@ app.use('/api/announcements', require('./routes/announcementRoutes'));
 app.use('/api/push', require('./routes/pushRoutes'));
 app.use('/api/settings', require('./routes/settingsRoutes'));
 app.use('/api/projects', require('./routes/projectRoutes'));
+app.use('/api/project-problems', require('./routes/projectProblemRoutes'));
 app.use('/api/notifications', require('./routes/notificationRoutes'));
 app.use('/api/performance', require('./routes/performanceRoutes'));
 app.use('/api/chat', require('./routes/chatRoutes'));

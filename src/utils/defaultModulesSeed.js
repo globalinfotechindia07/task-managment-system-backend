@@ -24,7 +24,8 @@ const DEFAULT_PLATFORM_MODULES = [
           { id: 'work_projects', name: 'Projects', path: '/admin/projects', icon: 'HiOutlineFolder', order: 1, isEnabled: true, defaultPermissionRule: 'perm_projects_or_staff' },
           { id: 'work_sprints', name: 'Sprints & Roadmap', path: '/admin/sprints', icon: 'HiOutlineRocketLaunch', order: 2, isEnabled: true, defaultPermissionRule: 'perm_sprints' },
           { id: 'work_tasks', name: 'Daily Tasks', path: '/admin/tasks', icon: 'HiOutlineClipboardDocumentList', order: 3, isEnabled: true, badgeKey: 'tasks', defaultPermissionRule: 'perm_tasks' },
-          { id: 'work_task_reports', name: 'Task Progress Reports', path: '/admin/reports', icon: 'HiOutlineDocumentText', order: 4, isEnabled: true, defaultPermissionRule: 'perm_reports' },
+          { id: 'work_project_problems', name: 'Problems & Features', path: '/admin/project-problems', icon: 'HiOutlineBugAnt', order: 4, isEnabled: true, defaultPermissionRule: 'perm_projects_or_staff' },
+          { id: 'work_task_reports', name: 'Task Progress Reports', path: '/admin/reports', icon: 'HiOutlineDocumentText', order: 5, isEnabled: true, defaultPermissionRule: 'perm_reports' },
         ],
       },
       {
@@ -252,6 +253,30 @@ const ensurePlatformModules = async () => {
   const count = await PlatformModule.countDocuments();
   if (count === 0) {
     await PlatformModule.insertMany(DEFAULT_PLATFORM_MODULES);
+  } else {
+    // Ensure new Work & Projects submenu ('work_project_problems') is present on existing seeded workspaces
+    const workMod = await PlatformModule.findOne({ key: 'work_operations' });
+    if (workMod) {
+      const alreadyHas = (workMod.menus || []).some((m) =>
+        (m.submenus || []).some((s) => s.id === 'work_project_problems' || s.path === '/admin/project-problems')
+      );
+      if (!alreadyHas) {
+        const workMenu = (workMod.menus || []).find((m) => m.id === 'work-projects') || workMod.menus?.[0];
+        if (workMenu) {
+          workMenu.submenus = workMenu.submenus || [];
+          workMenu.submenus.push({
+            id: 'work_project_problems',
+            name: 'Problems & Features',
+            path: '/admin/project-problems',
+            icon: 'HiOutlineBugAnt',
+            order: workMenu.submenus.length + 1,
+            isEnabled: true,
+            defaultPermissionRule: 'perm_projects_or_staff',
+          });
+          await workMod.save();
+        }
+      }
+    }
   }
   return PlatformModule.find().sort({ order: 1, createdAt: 1 }).lean();
 };
