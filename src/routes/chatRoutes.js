@@ -6,6 +6,7 @@ const {
   getMessages, 
   sendMessage, 
   sendMediaMessage,
+  editMessage,
   markAsRead,
   createGroup,
   updateGroup,
@@ -42,7 +43,8 @@ router.put('/groups/:groupId', upload.single('groupIcon'), updateGroup);
 router.get('/groups', getUserGroups);
 router.get('/group/:groupId', getGroupMessages);
 
-// Direct message routes
+// Direct & edited message routes
+router.put('/message/:messageId', editMessage);
 router.get('/:userId', getMessages);
 router.post('/send', sendMessage);
 router.post('/send-media', upload.single('media'), sendMediaMessage);

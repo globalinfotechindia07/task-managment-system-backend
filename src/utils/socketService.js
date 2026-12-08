@@ -168,9 +168,10 @@ const emitTaskUpdate = (userIds, event, payload) => {
   }
 };
 
-const emitChatEvent = (userId, event, payload) => {
-  if (io) {
-    io.to(userId.toString()).emit(event, payload);
+const emitChatEvent = (id, event, payload, isGroup = false) => {
+  if (io && id) {
+    const room = isGroup ? `group_${id}` : id.toString();
+    io.to(room).emit(event, payload);
   }
 };
 

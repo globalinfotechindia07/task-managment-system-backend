@@ -113,6 +113,56 @@ const sendMediaMessage = async (req, res) => {
   }
 };
 
+// @desc    Edit a sent text message (sender only)
+// @route   PUT /api/chat/message/:messageId
+// @access  Private
+const editMessage = async (req, res) => {
+  try {
+    const { messageId } = req.params;
+    const rawText = typeof req.body?.text === 'string' ? req.body.text : '';
+    const trimmedText = rawText.trim();
+
+    if (!trimmedText) {
+      return res.status(400).json({ message: 'Edited message text cannot be empty' });
+    }
+
+    const message = await Message.findById(messageId);
+    if (!message) {
+      return res.status(404).json({ message: 'Message not found' });
+    }
+
+    if (message.sender.toString() !== req.user._id.toString()) {
+      return res.status(403).json({ message: 'You can only edit your own messages' });
+    }
+
+    message.text = trimmedText;
+    message.isEdited = true;
+    message.editedAt = new Date();
+
+    const updatedMessage = await message.save();
+    await updatedMessage.populate('sender', 'name profilePicture');
+
+    // Broadcast edited message in real time via Socket.IO
+    if (updatedMessage.groupId) {
+      emitChatEvent(updatedMessage.groupId, 'message_updated', updatedMessage, true);
+    } else {
+      if (updatedMessage.receiver) {
+        emitChatEvent(updatedMessage.receiver, 'message_updated', updatedMessage, false);
+      }
+      if (
+        updatedMessage.sender?._id &&
+        String(updatedMessage.sender._id) !== String(updatedMessage.receiver)
+      ) {
+        emitChatEvent(updatedMessage.sender._id, 'message_updated', updatedMessage, false);
+      }
+    }
+
+    res.json(updatedMessage);
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
 // @desc    Mark messages from a user as read
 // @route   PUT /api/chat/read/:userId
 // @access  Private
@@ -316,10 +366,13 @@ const getConversations = async (req, res) => {
         designation: u.designation,
         unreadCount,
         latestMessage: latestMessage ? {
+          _id: latestMessage._id,
           text: latestMessage.text,
           mediaType: latestMessage.mediaType,
           createdAt: latestMessage.createdAt,
-          sender: latestMessage.sender
+          sender: latestMessage.sender,
+          isEdited: Boolean(latestMessage.isEdited),
+          editedAt: latestMessage.editedAt || null,
         } : null,
         updatedAt: latestMessage ? latestMessage.createdAt : new Date(0) // 1970 for sorting
       });
@@ -338,10 +391,13 @@ const getConversations = async (req, res) => {
         members: group.members,
         unreadCount: 0, // Group unread tracking requires a different schema structure
         latestMessage: latestMessage ? {
+          _id: latestMessage._id,
           text: latestMessage.text,
           mediaType: latestMessage.mediaType,
           createdAt: latestMessage.createdAt,
-          sender: latestMessage.sender
+          sender: latestMessage.sender,
+          isEdited: Boolean(latestMessage.isEdited),
+          editedAt: latestMessage.editedAt || null,
         } : null,
         updatedAt: latestMessage ? latestMessage.createdAt : group.createdAt
       });
@@ -376,6 +432,7 @@ module.exports = {
   getMessages,
   sendMessage,
   sendMediaMessage,
+  editMessage,
   markAsRead,
   createGroup,
   updateGroup,

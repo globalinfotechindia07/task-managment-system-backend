@@ -12,8 +12,11 @@ const {
   addFaq,
   updateFaq,
   deleteFaq,
+  uploadPlatformLogo,
+  removePlatformLogo,
 } = require('../controllers/siteContentController');
 const { protect, authorizeRoles } = require('../middleware/authMiddleware');
+const upload = require('../middleware/uploadMiddleware');
 
 // Public endpoints
 router.get('/public', getPublicContent);
@@ -25,6 +28,8 @@ router.use(protect, authorizeRoles('Super Admin'));
 
 router.get('/admin', getAdminContent);
 router.put('/', updateContent);
+router.post('/logo', upload.single('platformLogo'), uploadPlatformLogo);
+router.delete('/logo', removePlatformLogo);
 
 // FAQ management
 router.post('/faqs', addFaq);

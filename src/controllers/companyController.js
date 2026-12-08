@@ -14,6 +14,10 @@ const {
   createCashfreeOrder,
   verifyCashfreeOrder,
 } = require('../utils/paymentGatewayService');
+const {
+  ensurePlatformModules,
+  calculateCustomModulesQuote,
+} = require('../utils/defaultModulesSeed');
 
 /**
  * Shared payment verification helper for Razorpay & Cashfree across onboarding, add-ons, and upgrades.
@@ -279,7 +283,7 @@ const updateCompany = async (req, res) => {
 // @access  Private (Super Admin)
 const updateSubscription = async (req, res) => {
   try {
-    const { planId, status, durationDays, maxEmployees } = req.body;
+    const { planId, status, durationDays, maxEmployees, enabledModules } = req.body;
     const company = await Company.findById(req.params.id);
 
     if (!company) {
@@ -292,10 +296,16 @@ const updateSubscription = async (req, res) => {
         company.subscription.plan = plan._id;
         company.subscription.planName = plan.name;
         company.subscription.maxEmployees = maxEmployees || plan.maxEmployees;
+        company.subscription.billingCycle = plan.billingCycle || 'Monthly';
+        company.subscription.enabledModules = Array.isArray(plan.includedModules) ? plan.includedModules : [];
         const days = Number(durationDays) || plan.durationDays || 30;
         company.subscription.startDate = new Date();
         company.subscription.endDate = new Date(Date.now() + days * 24 * 60 * 60 * 1000);
       }
+    }
+
+    if (Array.isArray(enabledModules)) {
+      company.subscription.enabledModules = enabledModules;
     }
 
     if (status) {
@@ -474,7 +484,9 @@ const publicOnboardOffice = async (req, res) => {
       status: 'Active',
       startDate: new Date(),
       endDate: new Date(Date.now() + validityDays * 24 * 60 * 60 * 1000),
-      maxEmployees: plan.maxEmployees || 20
+      maxEmployees: plan.maxEmployees || 20,
+      billingCycle: plan.billingCycle || 'Monthly',
+      enabledModules: Array.isArray(plan.includedModules) ? plan.includedModules : [],
     };
 
     // 1. Create Company Document
@@ -728,7 +740,9 @@ const getTransactionInvoice = async (req, res) => {
       invoiceDate: transaction.paidAt,
       dueDate: transaction.paidAt,
       seller: {
-        companyName: 'Global Infotech India Pvt. Ltd.',
+        platformName: siteContent?.branding?.platformName || 'Global Infotech',
+        logoUrl: siteContent?.branding?.logoUrl || '',
+        companyName: `${siteContent?.branding?.platformName || 'Global Infotech'} India Pvt. Ltd.`,
         address: siteContent?.contactInfo?.address || 'Global Infotech Towers, Powai IT Park, Mumbai, Maharashtra 400076',
         gstNumber: '27AABCG1234F1Z8',
         sacCode: '998313', // IT SaaS Services SAC Code
@@ -738,6 +752,7 @@ const getTransactionInvoice = async (req, res) => {
       buyer: {
         companyName: transaction.company.name,
         companyCode: transaction.company.companyCode,
+        logo: transaction.company.logo || '',
         address: transaction.company.address || transaction.company.location || 'Head Office',
         location: transaction.company.location,
         gstNumber: transaction.company.gstNumber || 'Unregistered',
@@ -786,7 +801,7 @@ const createCheckoutOrder = async (req, res) => {
       return res.status(400).json({ message: 'User does not belong to any registered company.' });
     }
 
-    const { type, seatsCount, newPlanId, gateway } = req.body;
+    const { type, seatsCount, newPlanId, gateway, selectedModuleKeys, billingCycle } = req.body;
     const company = await Company.findById(companyId).populate('subscription.plan');
     if (!company) {
       return res.status(404).json({ message: 'Company not found' });
@@ -842,8 +857,24 @@ const createCheckoutOrder = async (req, res) => {
       basePrice = targetPlan.price || 0;
       itemName = `${targetPlan.name} Plan Upgrade`;
       description = `Upgrade to ${targetPlan.name} (${targetPlan.maxEmployees} User Seats)`;
+    } else if (type === 'CUSTOM_PLAN') {
+      const requestedSeats = parseInt(seatsCount, 10) || company.subscription?.maxEmployees || 15;
+      const modules = await ensurePlatformModules();
+      const quote = calculateCustomModulesQuote({
+        modules,
+        selectedModuleKeys: Array.isArray(selectedModuleKeys) ? selectedModuleKeys : [],
+        seatsCount: requestedSeats,
+        billingCycle: billingCycle || 'Monthly',
+      });
+      if (quote.selectedModuleKeys.length === 0) {
+        return res.status(400).json({ message: 'Please select at least one module for your custom plan.' });
+      }
+      basePrice = quote.basePrice;
+      seats = quote.seats;
+      itemName = `Custom Module Plan (${quote.billingCycle})`;
+      description = `${quote.selectedModuleKeys.length} Modules × ${quote.seats} Employees (${quote.billingCycle})`;
     } else {
-      return res.status(400).json({ message: 'Invalid checkout type. Expected ADDON or UPGRADE.' });
+      return res.status(400).json({ message: 'Invalid checkout type. Expected ADDON, UPGRADE, or CUSTOM_PLAN.' });
     }
 
     const gstAmount = Math.round(basePrice * 0.18);
@@ -1215,6 +1246,8 @@ const upgradeCompanyPlan = async (req, res) => {
     company.subscription.plan = newPlan._id;
     company.subscription.planName = newPlan.name;
     company.subscription.maxEmployees = newPlan.maxEmployees;
+    company.subscription.billingCycle = newPlan.billingCycle || 'Monthly';
+    company.subscription.enabledModules = Array.isArray(newPlan.includedModules) ? newPlan.includedModules : [];
     company.subscription.extraUsersCount = 0; // reset add-on seats on new tier
     company.subscription.status = 'Active';
     company.subscription.startDate = startDate;
@@ -1251,6 +1284,111 @@ const upgradeCompanyPlan = async (req, res) => {
   } catch (error) {
     console.error('Error upgrading plan:', error);
     res.status(500).json({ message: error.message || 'Failed to upgrade subscription plan' });
+  }
+};
+
+// @desc    Activate a Custom Modular Subscription Plan (Monthly or Yearly with per-employee pricing & off%)
+// @route   POST /api/companies/activate-custom-plan
+// @access  Private (Admin, CTO)
+const activateCustomPlan = async (req, res) => {
+  try {
+    const companyId = req.user.company?._id || req.user.company;
+    if (!companyId) {
+      return res.status(400).json({ message: 'User does not belong to any registered company.' });
+    }
+
+    const {
+      selectedModuleKeys = [],
+      seatsCount = 15,
+      billingCycle = 'Monthly',
+      paymentMethod = 'Razorpay',
+      paymentId,
+      orderId,
+      razorpaySignature,
+      paymentGateway = 'Razorpay',
+    } = req.body;
+
+    const company = await Company.findById(companyId);
+    if (!company) {
+      return res.status(404).json({ message: 'Company not found' });
+    }
+
+    const modules = await ensurePlatformModules();
+    const quote = calculateCustomModulesQuote({
+      modules,
+      selectedModuleKeys,
+      seatsCount,
+      billingCycle,
+    });
+
+    if (quote.selectedModuleKeys.length === 0) {
+      return res.status(400).json({ message: 'Please select at least one module.' });
+    }
+
+    const requestedGateway = paymentGateway || paymentMethod || 'Razorpay';
+    let verification = {};
+    if (quote.totalAmount > 0) {
+      verification = await verifyGatewayPayment({
+        paymentGateway: requestedGateway,
+        orderId,
+        paymentId,
+        signature: razorpaySignature,
+      });
+      if (!verification.ok) {
+        return res.status(400).json({ message: verification.message });
+      }
+    }
+
+    const txCount = await Transaction.countDocuments();
+    const invoiceNumber = `INV-${company.companyCode || 'ACME'}-CUST-${1000 + txCount}`;
+    const startDate = new Date();
+    const endDate = new Date(Date.now() + quote.durationDays * 24 * 60 * 60 * 1000);
+    const finalPaymentId = verification.paymentId || paymentId || `pay_custom_${Date.now()}`;
+    const finalOrderId = verification.orderId || orderId || `order_custom_${Date.now()}`;
+    const finalGateway = verification.gateway || requestedGateway;
+
+    const moduleNames = quote.breakdown.map((b) => b.name).join(', ');
+    const transaction = await Transaction.create({
+      company: company._id,
+      user: req.user._id,
+      plan: null,
+      planName: `Custom Modular Plan (${quote.billingCycle})`,
+      description: `Custom Plan: ${quote.seats} Employees × [${moduleNames}]`,
+      billingCycle: quote.billingCycle.toLowerCase(),
+      invoiceNumber,
+      amount: quote.totalAmount,
+      basePrice: quote.basePrice,
+      gstAmount: quote.gstAmount,
+      paymentGateway: finalGateway,
+      paymentId: finalPaymentId,
+      orderId: finalOrderId,
+      status: 'Success',
+      startDate,
+      endDate,
+      paidAt: new Date(),
+    });
+
+    company.subscription.plan = null;
+    company.subscription.planName = `Custom Modular (${quote.billingCycle})`;
+    company.subscription.billingCycle = quote.billingCycle;
+    company.subscription.enabledModules = quote.selectedModuleKeys;
+    company.subscription.maxEmployees = quote.seats;
+    company.subscription.extraUsersCount = 0;
+    company.subscription.status = 'Active';
+    company.subscription.startDate = startDate;
+    company.subscription.endDate = endDate;
+    await company.save();
+
+    res.status(200).json({
+      success: true,
+      message: `Custom ${quote.billingCycle} plan activated for ${quote.seats} employees across ${quote.selectedModuleKeys.length} modules!`,
+      subscription: company.subscription,
+      transaction,
+      quote,
+    });
+  } catch (error) {
+    console.error('Error activating custom plan:', error);
+    res.status(500).json({ message: error.message || 'Failed to activate custom plan' });
   }
 };
 
@@ -1547,6 +1685,85 @@ const removeLetterheadFile = async (req, res) => {
   }
 };
 
+// @desc    Upload / update company logo
+// @route   POST /api/companies/logo
+// @access  Private (Admin, CTO, Super Admin)
+const uploadCompanyLogo = async (req, res) => {
+  try {
+    if (!req.file) {
+      return res.status(400).json({ message: 'Please select a company logo image file to upload.' });
+    }
+
+    let companyId = req.companyId || req.user?.company?._id || req.user?.company;
+    if (req.user.role === 'Super Admin' && req.query.companyId) {
+      companyId = req.query.companyId;
+    }
+    if (!companyId) {
+      return res.status(404).json({ message: 'Company not found' });
+    }
+
+    const company = await Company.findById(companyId);
+    if (!company) {
+      return res.status(404).json({ message: 'Company not found' });
+    }
+
+    const logoUrl =
+      req.file.fieldname === 'logo'
+        ? `/uploads/project-logos/${req.file.filename}`
+        : `/uploads/${req.file.filename}`;
+
+    company.logo = logoUrl;
+    await company.save();
+
+    res.json({
+      success: true,
+      message: 'Company logo updated successfully!',
+      logo: company.logo,
+      company: {
+        _id: company._id,
+        name: company.name,
+        companyCode: company.companyCode,
+        logo: company.logo,
+      },
+    });
+  } catch (error) {
+    console.error('Error uploading company logo:', error);
+    res.status(500).json({ message: error.message || 'Failed to upload company logo' });
+  }
+};
+
+// @desc    Remove company logo
+// @route   DELETE /api/companies/logo
+// @access  Private (Admin, CTO, Super Admin)
+const removeCompanyLogo = async (req, res) => {
+  try {
+    let companyId = req.companyId || req.user?.company?._id || req.user?.company;
+    if (req.user.role === 'Super Admin' && req.query.companyId) {
+      companyId = req.query.companyId;
+    }
+    if (!companyId) {
+      return res.status(404).json({ message: 'Company not found' });
+    }
+
+    const company = await Company.findById(companyId);
+    if (!company) {
+      return res.status(404).json({ message: 'Company not found' });
+    }
+
+    company.logo = '';
+    await company.save();
+
+    res.json({
+      success: true,
+      message: 'Company logo removed successfully.',
+      logo: '',
+    });
+  } catch (error) {
+    console.error('Error removing company logo:', error);
+    res.status(500).json({ message: error.message || 'Failed to remove company logo' });
+  }
+};
+
 module.exports = {
   getCompanies,
   getCompany,
@@ -1561,8 +1778,11 @@ module.exports = {
   createCheckoutOrder,
   purchaseExtraUsers,
   upgradeCompanyPlan,
+  activateCustomPlan,
   getAllPlatformTransactions,
   getCompanyLetterhead,
   updateCompanyLetterhead,
   removeLetterheadFile,
+  uploadCompanyLogo,
+  removeCompanyLogo,
 };

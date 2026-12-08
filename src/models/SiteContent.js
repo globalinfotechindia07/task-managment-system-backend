@@ -33,6 +33,11 @@ const faqItemSchema = mongoose.Schema(
 
 const siteContentSchema = mongoose.Schema(
   {
+    branding: {
+      platformName: { type: String, default: 'Global Infotech' },
+      tagline: { type: String, default: 'Enterprise Cloud Hub' },
+      logoUrl: { type: String, default: '' }
+    },
     hero: {
       badge: { type: String, default: 'Unified SaaS Enterprise Workspace' },
       title: { type: String, default: 'Intelligent Company & Multi-Branch' },

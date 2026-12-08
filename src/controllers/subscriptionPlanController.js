@@ -17,7 +17,19 @@ const getPlans = async (req, res) => {
 // @access  Private (Super Admin)
 const createPlan = async (req, res) => {
   try {
-    const { name, price, billingCycle, maxEmployees, features, durationDays, description } = req.body;
+    const {
+      name,
+      price,
+      billingCycle,
+      maxEmployees,
+      features,
+      durationDays,
+      description,
+      includedModules,
+      discountPercent,
+      originalPrice,
+      perEmployeePricing,
+    } = req.body;
 
     const existingPlan = await SubscriptionPlan.findOne({ name });
     if (existingPlan) {
@@ -31,6 +43,10 @@ const createPlan = async (req, res) => {
       maxEmployees: Number(maxEmployees) || 20,
       features: Array.isArray(features) ? features : (features ? features.split(',').map(f => f.trim()) : undefined),
       durationDays: Number(durationDays) || (billingCycle === 'Yearly' ? 365 : 30),
+      includedModules: Array.isArray(includedModules) ? includedModules : [],
+      discountPercent: Math.min(95, Math.max(0, Number(discountPercent) || 0)),
+      originalPrice: Number(originalPrice) || 0,
+      perEmployeePricing: Boolean(perEmployeePricing),
       description: description || ''
     });
 
@@ -50,7 +66,20 @@ const updatePlan = async (req, res) => {
       return res.status(404).json({ message: 'Subscription plan not found' });
     }
 
-    const { name, price, billingCycle, maxEmployees, features, durationDays, description, isActive } = req.body;
+    const {
+      name,
+      price,
+      billingCycle,
+      maxEmployees,
+      features,
+      durationDays,
+      description,
+      isActive,
+      includedModules,
+      discountPercent,
+      originalPrice,
+      perEmployeePricing,
+    } = req.body;
 
     plan.name = name || plan.name;
     if (price !== undefined) plan.price = Number(price);
@@ -62,6 +91,18 @@ const updatePlan = async (req, res) => {
     if (durationDays !== undefined) plan.durationDays = Number(durationDays);
     if (description !== undefined) plan.description = description;
     if (isActive !== undefined) plan.isActive = Boolean(isActive);
+    if (includedModules !== undefined && Array.isArray(includedModules)) {
+      plan.includedModules = includedModules;
+    }
+    if (discountPercent !== undefined) {
+      plan.discountPercent = Math.min(95, Math.max(0, Number(discountPercent) || 0));
+    }
+    if (originalPrice !== undefined) {
+      plan.originalPrice = Math.max(0, Number(originalPrice) || 0);
+    }
+    if (perEmployeePricing !== undefined) {
+      plan.perEmployeePricing = Boolean(perEmployeePricing);
+    }
 
     const updatedPlan = await plan.save();
     res.json(updatedPlan);

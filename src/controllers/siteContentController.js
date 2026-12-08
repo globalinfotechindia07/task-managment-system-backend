@@ -28,6 +28,11 @@ exports.getPublicContent = async (req, res) => {
     const content = await getOrCreateContent();
     // Return sanitized object without exposing secret key
     const sanitized = {
+      branding: content.branding || {
+        platformName: 'Global Infotech',
+        tagline: 'Enterprise Cloud Hub',
+        logoUrl: ''
+      },
       hero: content.hero,
       aboutUs: content.aboutUs,
       contactInfo: content.contactInfo,
@@ -82,8 +87,14 @@ exports.updateContent = async (req, res) => {
   try {
     let content = await getOrCreateContent();
     
-    const { hero, aboutUs, contactInfo, termsAndConditions, privacyPolicy, paymentPolicy, refundPolicy, testimonials, faqs, paymentGateway } = req.body;
+    const { branding, hero, aboutUs, contactInfo, termsAndConditions, privacyPolicy, paymentPolicy, refundPolicy, testimonials, faqs, paymentGateway } = req.body;
 
+    if (branding) {
+      content.branding = {
+        ...(content.branding?.toObject ? content.branding.toObject() : content.branding || {}),
+        ...branding,
+      };
+    }
     if (hero) content.hero = { ...content.hero.toObject(), ...hero };
     if (aboutUs) content.aboutUs = { ...content.aboutUs.toObject(), ...aboutUs };
     if (contactInfo) content.contactInfo = { ...content.contactInfo.toObject(), ...contactInfo };
@@ -466,5 +477,61 @@ exports.createRazorpayOrder = async (req, res) => {
   } catch (error) {
     console.error('Payment Order Error:', error);
     res.status(500).json({ message: error.message || 'Error creating payment order' });
+  }
+};
+
+// @desc    Upload custom platform logo (Super Admin only)
+// @route   POST /api/site-content/logo
+// @access  Private (Super Admin only)
+exports.uploadPlatformLogo = async (req, res) => {
+  try {
+    if (!req.file) {
+      return res.status(400).json({ message: 'Please select a logo image file to upload.' });
+    }
+    const content = await getOrCreateContent();
+    const logoUrl =
+      req.file.fieldname === 'logo'
+        ? `/uploads/project-logos/${req.file.filename}`
+        : `/uploads/${req.file.filename}`;
+
+    content.branding = {
+      ...(content.branding?.toObject ? content.branding.toObject() : content.branding || {}),
+      platformName: req.body?.platformName?.trim() || content.branding?.platformName || 'Global Infotech',
+      tagline: req.body?.tagline?.trim() || content.branding?.tagline || 'Enterprise Cloud Hub',
+      logoUrl,
+    };
+
+    const saved = await content.save();
+    res.json({
+      success: true,
+      message: 'Platform logo updated successfully!',
+      logoUrl,
+      branding: saved.branding,
+    });
+  } catch (error) {
+    console.error('Error uploading platform logo:', error);
+    res.status(500).json({ message: error.message || 'Failed to upload platform logo' });
+  }
+};
+
+// @desc    Remove custom platform logo and restore default icon
+// @route   DELETE /api/site-content/logo
+// @access  Private (Super Admin only)
+exports.removePlatformLogo = async (req, res) => {
+  try {
+    const content = await getOrCreateContent();
+    content.branding = {
+      ...(content.branding?.toObject ? content.branding.toObject() : content.branding || {}),
+      logoUrl: '',
+    };
+    const saved = await content.save();
+    res.json({
+      success: true,
+      message: 'Platform logo removed; default branding restored.',
+      branding: saved.branding,
+    });
+  } catch (error) {
+    console.error('Error removing platform logo:', error);
+    res.status(500).json({ message: error.message || 'Failed to remove platform logo' });
   }
 };

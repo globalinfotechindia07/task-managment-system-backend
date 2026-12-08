@@ -13,11 +13,14 @@ const {
   getPlatformStats,
   purchaseExtraUsers,
   upgradeCompanyPlan,
+  activateCustomPlan,
   createCheckoutOrder,
   getAllPlatformTransactions,
   getCompanyLetterhead,
   updateCompanyLetterhead,
   removeLetterheadFile,
+  uploadCompanyLogo,
+  removeCompanyLogo,
 } = require('../controllers/companyController');
 const { protect, authorizeRoles } = require('../middleware/authMiddleware');
 const upload = require('../middleware/uploadMiddleware');
@@ -26,6 +29,19 @@ const upload = require('../middleware/uploadMiddleware');
 router.post('/public-onboard', publicOnboardOffice);
 
 router.use(protect);
+
+// Company Logo Upload & Removal (Must be before /:id routes)
+router.post(
+  '/logo',
+  authorizeRoles('Admin', 'CTO', 'Super Admin'),
+  upload.single('companyLogo'),
+  uploadCompanyLogo
+);
+router.delete(
+  '/logo',
+  authorizeRoles('Admin', 'CTO', 'Super Admin'),
+  removeCompanyLogo
+);
 
 // Company Letterhead & Document Branding (Must be before /:id routes)
 router.get('/letterhead', getCompanyLetterhead);
@@ -51,6 +67,7 @@ router.get('/transactions/:id/invoice', authorizeRoles('Admin', 'CTO', 'Super Ad
 router.post('/create-checkout-order', authorizeRoles('Admin', 'CTO'), createCheckoutOrder);
 router.post('/purchase-extra-users', authorizeRoles('Admin', 'CTO'), purchaseExtraUsers);
 router.post('/upgrade-plan', authorizeRoles('Admin', 'CTO'), upgradeCompanyPlan);
+router.post('/activate-custom-plan', authorizeRoles('Admin', 'CTO'), activateCustomPlan);
 
 // Super Admin platform statistics & global billing
 router.get('/platform/stats', authorizeRoles('Super Admin'), getPlatformStats);

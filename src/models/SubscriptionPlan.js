@@ -39,6 +39,25 @@ const subscriptionPlanSchema = mongoose.Schema(
       required: true,
       default: 30, // 30 days for monthly, 365 for yearly
     },
+    includedModules: {
+      type: [String],
+      default: [], // Empty array = includes all active platform modules
+    },
+    discountPercent: {
+      type: Number,
+      default: 0,
+      min: 0,
+      max: 95,
+    },
+    originalPrice: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+    perEmployeePricing: {
+      type: Boolean,
+      default: false,
+    },
     description: {
       type: String,
       default: '',

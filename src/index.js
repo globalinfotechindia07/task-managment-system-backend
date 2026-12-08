@@ -60,6 +60,7 @@ app.use('/api/reports-center', require('./routes/reportExportRoutes'));
 app.use('/api/agreements', require('./routes/agreementRoutes'));
 app.use('/api/permission-requests', require('./routes/permissionRequestRoutes'));
 app.use('/api/government-updates', require('./routes/governmentUpdateRoutes'));
+app.use('/api/modules', require('./routes/platformModuleRoutes'));
 
 // Serve static files for uploads
 app.use('/uploads', express.static(path.join(__dirname, '../uploads')));

@@ -90,6 +90,15 @@ const companySchema = mongoose.Schema(
         type: Number,
         default: 15,
       },
+      billingCycle: {
+        type: String,
+        enum: ['Monthly', 'Quarterly', 'Yearly'],
+        default: 'Monthly',
+      },
+      enabledModules: {
+        type: [String],
+        default: [], // Empty = legacy full access; non-empty = restricted to purchased modules
+      },
       extraUsersCount: {
         type: Number,
         default: 0,
