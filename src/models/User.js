@@ -64,8 +64,34 @@ const userSchema = mongoose.Schema({
       type: String
     },
     profilePicture: {
-      type: String
+      type: String,
+      default: ''
     },
+    totalExperienceYears: {
+      type: String,
+      default: '',
+      trim: true
+    },
+    skills: {
+      type: [String],
+      default: []
+    },
+    education: [
+      {
+        degree: { type: String, trim: true, default: '' },
+        institution: { type: String, trim: true, default: '' },
+        year: { type: String, trim: true, default: '' },
+        grade: { type: String, trim: true, default: '' },
+      }
+    ],
+    experience: [
+      {
+        company: { type: String, trim: true, default: '' },
+        role: { type: String, trim: true, default: '' },
+        duration: { type: String, trim: true, default: '' },
+        description: { type: String, trim: true, default: '' },
+      }
+    ],
     isDemo: {
       type: Boolean,
       default: false

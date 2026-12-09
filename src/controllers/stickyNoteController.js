@@ -195,9 +195,15 @@ exports.createStickyNote = async (req, res) => {
     let parsedReminder = null;
     if (reminderAt) {
       const d = new Date(reminderAt);
-      if (!isNaN(d.getTime())) {
-        parsedReminder = d;
+      if (isNaN(d.getTime())) {
+        return res.status(400).json({ message: 'Invalid reminder date/time provided' });
       }
+      if (d.getTime() < Date.now() - 60 * 1000) {
+        return res.status(400).json({
+          message: 'Reminder date and time cannot be in the past. Please select a future date and time.',
+        });
+      }
+      parsedReminder = d;
     }
 
     const note = await StickyNote.create({
@@ -284,11 +290,19 @@ exports.updateStickyNote = async (req, res) => {
     if (reminderAt !== undefined) {
       if (reminderAt) {
         const d = new Date(reminderAt);
-        if (!isNaN(d.getTime())) {
-          note.reminderAt = d;
-          // If updated to future date, reset reminderSent flag
-          note.reminderSent = false;
+        if (isNaN(d.getTime())) {
+          return res.status(400).json({ message: 'Invalid reminder date/time provided' });
         }
+        const prevTime = note.reminderAt ? new Date(note.reminderAt).getTime() : null;
+        const isChanged = prevTime === null || Math.abs(prevTime - d.getTime()) > 1000;
+        if (isChanged && d.getTime() < Date.now() - 60 * 1000) {
+          return res.status(400).json({
+            message: 'Reminder date and time cannot be in the past. Please select a future date and time.',
+          });
+        }
+        note.reminderAt = d;
+        // If updated to future date, reset reminderSent flag
+        note.reminderSent = false;
       } else {
         note.reminderAt = null;
         note.reminderSent = false;

@@ -3,6 +3,24 @@ const User = require('../models/User');
 const { sendAnnouncementEmail } = require('../utils/emailService');
 const { sendNotificationToUser } = require('../utils/pushService');
 
+const validateAnnouncementDates = (scheduledDate, expireDate) => {
+  const graceNow = new Date(Date.now() - 60 * 1000);
+  if (scheduledDate) {
+    const sched = new Date(scheduledDate);
+    if (Number.isNaN(sched.getTime())) return 'Invalid scheduled date';
+    if (sched < graceNow) return 'Previous/past date cannot be selected for scheduled date';
+  }
+  if (expireDate) {
+    const exp = new Date(expireDate);
+    if (Number.isNaN(exp.getTime())) return 'Invalid expire date';
+    if (exp < graceNow) return 'Previous/past date cannot be selected for expire date';
+  }
+  if (scheduledDate && expireDate && new Date(expireDate) <= new Date(scheduledDate)) {
+    return 'Expire date must be after scheduled date';
+  }
+  return null;
+};
+
 // @desc    Get all announcements
 // @route   GET /api/announcements
 // @access  Private
@@ -27,6 +45,11 @@ const getAnnouncements = async (req, res) => {
 const createAnnouncement = async (req, res) => {
   try {
     const { title, content, priority, scheduledDate, expireDate } = req.body;
+
+    const dateError = validateAnnouncementDates(scheduledDate, expireDate);
+    if (dateError) {
+      return res.status(400).json({ message: dateError });
+    }
 
     const attachments = req.files ? req.files.map(file => `/uploads/${file.filename}`) : [];
 
@@ -114,7 +137,15 @@ const updateAnnouncement = async (req, res) => {
     }
 
     const { title, content, priority, scheduledDate, expireDate } = req.body;
-    
+
+    const dateError = validateAnnouncementDates(
+      scheduledDate || undefined,
+      expireDate || undefined
+    );
+    if (dateError) {
+      return res.status(400).json({ message: dateError });
+    }
+
     announcement.title = title || announcement.title;
     announcement.content = content || announcement.content;
     announcement.priority = priority || announcement.priority;

@@ -1,6 +1,64 @@
 const Project = require('../models/Project');
 const User = require('../models/User');
 
+const parseJsonSafe = (value, fallback) => {
+  if (value === undefined || value === null || value === '') return fallback;
+  if (typeof value === 'object') return value;
+  if (typeof value === 'string') {
+    try {
+      return JSON.parse(value);
+    } catch {
+      return fallback;
+    }
+  }
+  return fallback;
+};
+
+const normalizeRoadmap = (raw) => {
+  const arr = parseJsonSafe(raw, []);
+  if (!Array.isArray(arr)) return [];
+  return arr
+    .filter((item) => item && String(item.phaseTitle || '').trim())
+    .map((item, idx) => ({
+      phaseTitle: String(item.phaseTitle).trim(),
+      description: String(item.description || '').trim(),
+      targetDate: item.targetDate || null,
+      status: ['Planned', 'In Progress', 'Completed', 'Delayed'].includes(item.status)
+        ? item.status
+        : 'Planned',
+      order: typeof item.order === 'number' ? item.order : idx + 1,
+    }));
+};
+
+const normalizeFlowchartSteps = (raw) => {
+  const arr = parseJsonSafe(raw, []);
+  if (!Array.isArray(arr)) return [];
+  return arr
+    .filter((item) => item && String(item.stepTitle || '').trim())
+    .map((item, idx) => ({
+      stepTitle: String(item.stepTitle).trim(),
+      details: String(item.details || '').trim(),
+      order: typeof item.order === 'number' ? item.order : idx + 1,
+    }));
+};
+
+const mapUploadedDocuments = (files = []) => {
+  if (!Array.isArray(files) || files.length === 0) return [];
+  return files.map((file) => {
+    const isImage =
+      (file.mimetype && file.mimetype.startsWith('image/')) ||
+      /\.(jpg|jpeg|png|gif|webp|svg)$/i.test(file.originalname || '');
+    return {
+      title: file.originalname,
+      fileName: file.originalname,
+      fileUrl: `/uploads/project-docs/${file.filename}`,
+      fileType: isImage ? 'image' : 'document',
+      size: file.size || 0,
+      uploadedAt: new Date(),
+    };
+  });
+};
+
 // @desc    Get all projects
 // @route   GET /api/projects
 // @access  Private (All authenticated staff in the company)
@@ -62,11 +120,22 @@ const getProjectById = async (req, res) => {
 const createProject = async (req, res) => {
   try {
     const { name, description, status, startDate, endDate, companyId } = req.body;
-    
+
     let logo = '';
-    if (req.file) {
-      logo = `/uploads/project-logos/${req.file.filename}`;
+    const logoFile = req.files?.logo?.[0] || req.file;
+    if (logoFile) {
+      logo = `/uploads/project-logos/${logoFile.filename}`;
     }
+
+    const flowchartFile = req.files?.flowchartImage?.[0];
+    const flowchartImageUrl = flowchartFile
+      ? `/uploads/project-docs/${flowchartFile.filename}`
+      : '';
+
+    const parsedPlanning = parseJsonSafe(req.body.planning, {});
+    const parsedFlowchart = parseJsonSafe(req.body.flowchart, {});
+    const roadmap = normalizeRoadmap(req.body.roadmap);
+    const documents = mapUploadedDocuments(req.files?.documents || []);
 
     const targetCompanyId = req.companyId || req.user.company?._id || req.user.company || companyId;
 
@@ -77,7 +146,20 @@ const createProject = async (req, res) => {
       startDate,
       endDate,
       logo,
-      company: targetCompanyId
+      company: targetCompanyId,
+      planning: {
+        objectives: String(parsedPlanning?.objectives || '').trim(),
+        architectureNotes: String(parsedPlanning?.architectureNotes || '').trim(),
+        techStack: String(parsedPlanning?.techStack || '').trim(),
+        risks: String(parsedPlanning?.risks || '').trim(),
+      },
+      roadmap,
+      flowchart: {
+        notes: String(parsedFlowchart?.notes || '').trim(),
+        imageUrl: flowchartImageUrl,
+        steps: normalizeFlowchartSteps(parsedFlowchart?.steps),
+      },
+      documents,
     });
 
     const createdProject = await project.save();
@@ -103,8 +185,63 @@ const updateProject = async (req, res) => {
       project.startDate = startDate !== undefined ? startDate : project.startDate;
       project.endDate = endDate !== undefined ? endDate : project.endDate;
 
-      if (req.file) {
-        project.logo = `/uploads/project-logos/${req.file.filename}`;
+      const logoFile = req.files?.logo?.[0] || req.file;
+      if (logoFile) {
+        project.logo = `/uploads/project-logos/${logoFile.filename}`;
+      }
+
+      if (req.body.planning !== undefined) {
+        const parsedPlanning = parseJsonSafe(req.body.planning, {});
+        project.planning = {
+          objectives: String(parsedPlanning?.objectives || '').trim(),
+          architectureNotes: String(parsedPlanning?.architectureNotes || '').trim(),
+          techStack: String(parsedPlanning?.techStack || '').trim(),
+          risks: String(parsedPlanning?.risks || '').trim(),
+        };
+      }
+
+      if (req.body.roadmap !== undefined) {
+        project.roadmap = normalizeRoadmap(req.body.roadmap);
+      }
+
+      if (
+        req.body.flowchart !== undefined ||
+        req.files?.flowchartImage?.[0] ||
+        req.body.removeFlowchartImage === 'true'
+      ) {
+        const parsedFlowchart = parseJsonSafe(req.body.flowchart, {});
+        const currentFlowchart = project.flowchart || {};
+        let nextImageUrl = currentFlowchart.imageUrl || '';
+        if (req.body.removeFlowchartImage === 'true') {
+          nextImageUrl = '';
+        }
+        if (req.files?.flowchartImage?.[0]) {
+          nextImageUrl = `/uploads/project-docs/${req.files.flowchartImage[0].filename}`;
+        }
+
+        project.flowchart = {
+          notes:
+            parsedFlowchart?.notes !== undefined
+              ? String(parsedFlowchart.notes || '').trim()
+              : currentFlowchart.notes || '',
+          imageUrl: nextImageUrl,
+          steps:
+            parsedFlowchart?.steps !== undefined
+              ? normalizeFlowchartSteps(parsedFlowchart.steps)
+              : currentFlowchart.steps || [],
+        };
+      }
+
+      const removeDocIds = new Set(parseJsonSafe(req.body.removeDocumentIds, []));
+      if (removeDocIds.size > 0) {
+        project.documents = (project.documents || []).filter(
+          (doc) => !removeDocIds.has(doc._id.toString())
+        );
+      }
+
+      const uploadedDocs = mapUploadedDocuments(req.files?.documents || []);
+      if (uploadedDocs.length > 0) {
+        project.documents = [...(project.documents || []), ...uploadedDocs];
       }
 
       const updatedProject = await project.save();

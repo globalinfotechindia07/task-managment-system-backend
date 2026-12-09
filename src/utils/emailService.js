@@ -102,6 +102,10 @@ const sendEmail = async (to, subject, html, options = {}) => {
     html,
   };
 
+  if (Array.isArray(options?.attachments) && options.attachments.length > 0) {
+    mailOptions.attachments = options.attachments;
+  }
+
   try {
     await transporter.sendMail(mailOptions);
     await EmailLog.create({

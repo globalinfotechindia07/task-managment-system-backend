@@ -8,6 +8,12 @@ const offerLetterSchema = new mongoose.Schema(
       required: true,
       index: true,
     },
+    user: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+      index: true,
+    },
     offerNumber: {
       type: String,
       required: true,
@@ -104,7 +110,23 @@ const offerLetterSchema = new mongoose.Schema(
       type: String,
       default: '',
     },
+    customContent: {
+      type: String,
+      default: '',
+    },
     // Letterhead template settings
+    letterheadUrl: {
+      type: String,
+      default: '',
+    },
+    letterheadHeaderHeight: {
+      type: Number,
+      default: 130,
+    },
+    letterheadFooterHeight: {
+      type: Number,
+      default: 80,
+    },
     useLetterhead: {
       type: Boolean,
       default: true,

@@ -9,6 +9,55 @@ const { sendWelcomeUserEmail } = require('../utils/emailService');
 const { getUserPermissions, ALL_SUBMENUS } = require('../utils/roleDefaults');
 const { logAudit } = require('../utils/auditLogger');
 
+const parseJsonArray = (val, fallback = []) => {
+  if (Array.isArray(val)) return val;
+  if (typeof val === 'string' && val.trim()) {
+    try {
+      const parsed = JSON.parse(val);
+      return Array.isArray(parsed) ? parsed : fallback;
+    } catch {
+      return fallback;
+    }
+  }
+  return fallback;
+};
+
+const normalizeEducation = (raw) =>
+  parseJsonArray(raw, [])
+    .filter((item) => item && (String(item.degree || '').trim() || String(item.institution || '').trim()))
+    .map((item) => ({
+      degree: String(item.degree || '').trim(),
+      institution: String(item.institution || '').trim(),
+      year: String(item.year || '').trim(),
+      grade: String(item.grade || '').trim(),
+    }));
+
+const normalizeExperience = (raw) =>
+  parseJsonArray(raw, [])
+    .filter((item) => item && (String(item.company || '').trim() || String(item.role || '').trim()))
+    .map((item) => ({
+      company: String(item.company || '').trim(),
+      role: String(item.role || '').trim(),
+      duration: String(item.duration || '').trim(),
+      description: String(item.description || '').trim(),
+    }));
+
+const normalizeSkills = (raw) => {
+  if (Array.isArray(raw)) {
+    return raw.map((s) => String(s).trim()).filter(Boolean);
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed.map((s) => String(s).trim()).filter(Boolean);
+    } catch {
+      // comma-separated fallback
+    }
+    return raw.split(',').map((s) => s.trim()).filter(Boolean);
+  }
+  return [];
+};
+
 const ensureStaffManagementAccess = (req, targetUser, requireEdit = false) => {
   const currentCompanyId = (req.companyId || req.user.company?._id || req.user.company || '').toString();
   const userCompanyId = (targetUser.company?._id || targetUser.company || '').toString();
@@ -138,9 +187,16 @@ const getUsers = async (req, res) => {
 // @route   POST /api/users
 // @access  Private/Admin
 const createUser = async (req, res) => {
-  const { name, email, password, role, designation, status, department, teamHead, companyId } = req.body;
+  const { name, email, password, confirmPassword, role, designation, status, department, teamHead, companyId, phone, totalExperienceYears } = req.body;
 
   try {
+    if (!password) {
+      return res.status(400).json({ message: 'Password is required' });
+    }
+    if (confirmPassword !== undefined && confirmPassword !== password) {
+      return res.status(400).json({ message: 'Password and Confirm Password do not match' });
+    }
+
     const userExists = await User.findOne({ email });
     if (userExists) {
       return res.status(400).json({ message: 'User with this email already exists' });
@@ -210,6 +266,11 @@ const createUser = async (req, res) => {
       }
     }
 
+    const profilePicture = req.file ? `/uploads/${req.file.filename}` : '';
+    const education = normalizeEducation(req.body.education);
+    const experience = normalizeExperience(req.body.experience);
+    const skills = normalizeSkills(req.body.skills);
+
     const user = await User.create({
       name,
       email,
@@ -222,6 +283,12 @@ const createUser = async (req, res) => {
       createdBy: req.user._id,
       department: department || undefined,
       teamHead: teamHead ? (typeof teamHead === 'object' ? teamHead._id : teamHead) : (req.user.role === 'Team Head' ? req.user._id : undefined),
+      phone: phone || '',
+      profilePicture,
+      totalExperienceYears: totalExperienceYears || '',
+      skills,
+      education,
+      experience,
     });
 
     if (user) {
@@ -243,6 +310,12 @@ const createUser = async (req, res) => {
         company: user.company,
         department: user.department,
         teamHead: user.teamHead,
+        phone: user.phone,
+        profilePicture: user.profilePicture,
+        totalExperienceYears: user.totalExperienceYears,
+        skills: user.skills,
+        education: user.education,
+        experience: user.experience,
       });
     } else {
       res.status(400).json({ message: 'Invalid user data' });
@@ -291,7 +364,28 @@ const updateUser = async (req, res) => {
     user.name = req.body.name || user.name;
     user.email = req.body.email || user.email;
     if (req.body.password) {
+      if (req.body.confirmPassword !== undefined && req.body.confirmPassword !== req.body.password) {
+        return res.status(400).json({ message: 'Password and Confirm Password do not match' });
+      }
       user.password = req.body.password;
+    }
+    if (req.file) {
+      user.profilePicture = `/uploads/${req.file.filename}`;
+    } else if (req.body.removeProfilePicture === 'true') {
+      user.profilePicture = '';
+    }
+    if (req.body.phone !== undefined) user.phone = req.body.phone;
+    if (req.body.totalExperienceYears !== undefined) {
+      user.totalExperienceYears = String(req.body.totalExperienceYears || '').trim();
+    }
+    if (req.body.skills !== undefined) {
+      user.skills = normalizeSkills(req.body.skills);
+    }
+    if (req.body.education !== undefined) {
+      user.education = normalizeEducation(req.body.education);
+    }
+    if (req.body.experience !== undefined) {
+      user.experience = normalizeExperience(req.body.experience);
     }
 
     if (req.body.role) {
@@ -347,6 +441,12 @@ const updateUser = async (req, res) => {
       company: updatedUser.company,
       department: updatedUser.department,
       teamHead: updatedUser.teamHead,
+      phone: updatedUser.phone,
+      profilePicture: updatedUser.profilePicture,
+      totalExperienceYears: updatedUser.totalExperienceYears,
+      skills: updatedUser.skills,
+      education: updatedUser.education,
+      experience: updatedUser.experience,
     });
   } catch (error) {
     res.status(500).json({ message: error.message });

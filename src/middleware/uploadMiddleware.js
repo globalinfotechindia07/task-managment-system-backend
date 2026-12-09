@@ -29,7 +29,15 @@ const storage = multer.diskStorage({
 });
 
 const fileFilter = (req, file, cb) => {
-  // Accept images only
+  // Allow PDF or image files for company/offer letterheads
+  if (file.fieldname === 'letterheadImage' || file.fieldname === 'letterhead') {
+    if (!file.originalname.match(/\.(jpg|jpeg|png|gif|webp|pdf)$/i)) {
+      return cb(new Error('Only image (JPG, PNG, WEBP) or PDF files are allowed for letterhead!'), false);
+    }
+    return cb(null, true);
+  }
+
+  // Accept images only for other upload fields
   if (!file.originalname.match(/\.(jpg|jpeg|png|gif|webp)$/i)) {
     return cb(new Error('Only image files are allowed!'), false);
   }

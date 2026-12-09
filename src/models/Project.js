@@ -212,6 +212,54 @@ const projectSchema = new mongoose.Schema(
 
     // Client Deliverables Checklist
     deliverables: [deliverableSchema],
+
+    // Project Planning Details
+    planning: {
+      objectives: { type: String, default: '', trim: true },
+      architectureNotes: { type: String, default: '', trim: true },
+      techStack: { type: String, default: '', trim: true },
+      risks: { type: String, default: '', trim: true },
+    },
+
+    // Project Roadmap Phases
+    roadmap: [
+      {
+        phaseTitle: { type: String, required: true, trim: true },
+        description: { type: String, default: '', trim: true },
+        targetDate: { type: Date, default: null },
+        status: {
+          type: String,
+          enum: ['Planned', 'In Progress', 'Completed', 'Delayed'],
+          default: 'Planned',
+        },
+        order: { type: Number, default: 0 },
+      },
+    ],
+
+    // Project Flowchart (Diagram Image + Step-by-Step Flow)
+    flowchart: {
+      notes: { type: String, default: '', trim: true },
+      imageUrl: { type: String, default: '' },
+      steps: [
+        {
+          stepTitle: { type: String, required: true, trim: true },
+          details: { type: String, default: '', trim: true },
+          order: { type: Number, default: 0 },
+        },
+      ],
+    },
+
+    // Project Related Documents
+    documents: [
+      {
+        title: { type: String, default: '', trim: true },
+        fileName: { type: String, required: true },
+        fileUrl: { type: String, required: true },
+        fileType: { type: String, default: 'document' },
+        size: { type: Number, default: 0 },
+        uploadedAt: { type: Date, default: Date.now },
+      },
+    ],
   },
   { timestamps: true }
 );

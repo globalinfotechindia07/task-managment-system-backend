@@ -8,8 +8,10 @@ const {
   deleteOfferLetter,
   updateOfferLetterStatus,
   sendOfferLetterEmail,
+  downloadOfferLetterPdf,
 } = require('../controllers/offerLetterController');
 const { protect } = require('../middleware/authMiddleware');
+const upload = require('../middleware/uploadMiddleware');
 
 router.use(protect);
 
@@ -42,14 +44,15 @@ router.use(authorizeOfferLetterAccess);
 
 router.route('/')
   .get(getOfferLetters)
-  .post(createOfferLetter);
+  .post(upload.single('letterheadImage'), createOfferLetter);
 
 router.route('/:id')
   .get(getOfferLetterById)
-  .put(updateOfferLetter)
+  .put(upload.single('letterheadImage'), updateOfferLetter)
   .delete(deleteOfferLetter);
 
 router.patch('/:id/status', updateOfferLetterStatus);
 router.post('/:id/send-email', sendOfferLetterEmail);
+router.get('/:id/pdf', downloadOfferLetterPdf);
 
 module.exports = router;

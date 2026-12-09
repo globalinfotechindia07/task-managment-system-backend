@@ -2,6 +2,7 @@ const OfferLetter = require('../models/OfferLetter');
 const Company = require('../models/Company');
 const SalaryStructure = require('../models/SalaryStructure');
 const { sendEmail } = require('../utils/emailService');
+const { generateOfferLetterPdf } = require('../utils/offerLetterPdf');
 
 // Default standard enterprise offer letter terms and conditions
 const getDefaultOfferTerms = (companyName = 'the Company') => {
@@ -65,6 +66,7 @@ exports.getOfferLetters = async (req, res) => {
     }
 
     const offers = await OfferLetter.find(filter)
+      .populate('user', 'name email role designation department phone profilePicture')
       .populate('createdBy', 'name email designation')
       .populate('salaryStructure', 'name code employmentType')
       .sort({ createdAt: -1 });
@@ -94,6 +96,7 @@ exports.getOfferLetterById = async (req, res) => {
   try {
     const offer = await OfferLetter.findById(req.params.id)
       .populate('company')
+      .populate('user', 'name email role designation department phone profilePicture')
       .populate('salaryStructure')
       .populate('createdBy', 'name email designation');
 
@@ -128,6 +131,8 @@ exports.createOfferLetter = async (req, res) => {
     }
 
     const {
+      user: bodyUser,
+      userId,
       candidateName,
       candidateEmail,
       candidatePhone,
@@ -146,6 +151,10 @@ exports.createOfferLetter = async (req, res) => {
       salaryBreakup,
       termsAndConditions,
       customNotes,
+      customContent,
+      letterheadHeaderHeight,
+      letterheadFooterHeight,
+      saveAsCompanyLetterhead,
       useLetterhead,
       includeSignAndSeal,
       status,
@@ -155,6 +164,31 @@ exports.createOfferLetter = async (req, res) => {
       return res.status(400).json({ message: 'Candidate name, email, designation, and joining date are required' });
     }
 
+    let parsedBreakup = salaryBreakup;
+    if (typeof salaryBreakup === 'string') {
+      try {
+        parsedBreakup = JSON.parse(salaryBreakup);
+      } catch {
+        parsedBreakup = [];
+      }
+    }
+
+    let uploadedLetterheadUrl = req.body.letterheadUrl || '';
+    if (req.file) {
+      uploadedLetterheadUrl = `/uploads/${req.file.filename}`;
+      if (saveAsCompanyLetterhead === 'true' || saveAsCompanyLetterhead === true) {
+        if (!company.letterhead) company.letterhead = {};
+        company.letterhead.url = uploadedLetterheadUrl;
+        if (letterheadHeaderHeight !== undefined) {
+          company.letterhead.headerHeight = Number(letterheadHeaderHeight) || 130;
+        }
+        if (letterheadFooterHeight !== undefined) {
+          company.letterhead.footerHeight = Number(letterheadFooterHeight) || 80;
+        }
+        await company.save();
+      }
+    }
+
     const offerNumber = await generateOfferNumber(companyId);
 
     const defaultTerms =
@@ -162,8 +196,11 @@ exports.createOfferLetter = async (req, res) => {
         ? termsAndConditions
         : company.letterhead?.defaultOfferTerms || getDefaultOfferTerms(company.name);
 
+    const linkedUserId = bodyUser || userId || null;
+
     const newOffer = await OfferLetter.create({
       company: companyId,
+      user: linkedUserId || null,
       offerNumber,
       candidateName: candidateName.trim(),
       candidateEmail: candidateEmail.trim().toLowerCase(),
@@ -180,17 +217,26 @@ exports.createOfferLetter = async (req, res) => {
       annualCTC: Number(annualCTC) || 0,
       monthlyGross: Number(monthlyGross) || Math.round((Number(annualCTC) || 0) / 12),
       netMonthlyTakeHome: Number(netMonthlyTakeHome) || 0,
-      salaryBreakup: Array.isArray(salaryBreakup) ? salaryBreakup : [],
+      salaryBreakup: Array.isArray(parsedBreakup) ? parsedBreakup : [],
       termsAndConditions: defaultTerms,
       customNotes: customNotes || '',
-      useLetterhead: useLetterhead !== undefined ? useLetterhead : true,
-      includeSignAndSeal: includeSignAndSeal !== undefined ? includeSignAndSeal : true,
+      customContent: customContent || '',
+      letterheadUrl: uploadedLetterheadUrl,
+      letterheadHeaderHeight:
+        letterheadHeaderHeight !== undefined ? Number(letterheadHeaderHeight) || 130 : company.letterhead?.headerHeight || 130,
+      letterheadFooterHeight:
+        letterheadFooterHeight !== undefined ? Number(letterheadFooterHeight) || 80 : company.letterhead?.footerHeight || 80,
+      useLetterhead: useLetterhead !== undefined ? useLetterhead === true || useLetterhead === 'true' : true,
+      includeSignAndSeal:
+        includeSignAndSeal !== undefined ? includeSignAndSeal === true || includeSignAndSeal === 'true' : true,
       status: status || 'Draft',
       createdBy: req.user._id,
       updatedBy: req.user._id,
     });
 
     const populatedOffer = await OfferLetter.findById(newOffer._id)
+      .populate('company')
+      .populate('user', 'name email role designation department phone profilePicture')
       .populate('salaryStructure', 'name code employmentType')
       .populate('createdBy', 'name email designation');
 
@@ -219,6 +265,8 @@ exports.updateOfferLetter = async (req, res) => {
     }
 
     const {
+      user: bodyUser,
+      userId,
       candidateName,
       candidateEmail,
       candidatePhone,
@@ -237,11 +285,19 @@ exports.updateOfferLetter = async (req, res) => {
       salaryBreakup,
       termsAndConditions,
       customNotes,
+      customContent,
+      letterheadHeaderHeight,
+      letterheadFooterHeight,
+      removeLetterheadImage,
+      saveAsCompanyLetterhead,
       useLetterhead,
       includeSignAndSeal,
       status,
     } = req.body;
 
+    if (bodyUser !== undefined || userId !== undefined) {
+      offer.user = bodyUser || userId || null;
+    }
     if (candidateName !== undefined) offer.candidateName = candidateName.trim();
     if (candidateEmail !== undefined) offer.candidateEmail = candidateEmail.trim().toLowerCase();
     if (candidatePhone !== undefined) offer.candidatePhone = candidatePhone;
@@ -257,11 +313,41 @@ exports.updateOfferLetter = async (req, res) => {
     if (annualCTC !== undefined) offer.annualCTC = Number(annualCTC);
     if (monthlyGross !== undefined) offer.monthlyGross = Number(monthlyGross);
     if (netMonthlyTakeHome !== undefined) offer.netMonthlyTakeHome = Number(netMonthlyTakeHome);
-    if (salaryBreakup !== undefined) offer.salaryBreakup = salaryBreakup;
+    if (salaryBreakup !== undefined) {
+      let parsedBreakup = salaryBreakup;
+      if (typeof salaryBreakup === 'string') {
+        try {
+          parsedBreakup = JSON.parse(salaryBreakup);
+        } catch {
+          parsedBreakup = offer.salaryBreakup;
+        }
+      }
+      offer.salaryBreakup = parsedBreakup;
+    }
     if (termsAndConditions !== undefined) offer.termsAndConditions = termsAndConditions;
     if (customNotes !== undefined) offer.customNotes = customNotes;
-    if (useLetterhead !== undefined) offer.useLetterhead = useLetterhead;
-    if (includeSignAndSeal !== undefined) offer.includeSignAndSeal = includeSignAndSeal;
+    if (customContent !== undefined) offer.customContent = customContent;
+    if (letterheadHeaderHeight !== undefined) offer.letterheadHeaderHeight = Number(letterheadHeaderHeight) || 130;
+    if (letterheadFooterHeight !== undefined) offer.letterheadFooterHeight = Number(letterheadFooterHeight) || 80;
+
+    if (req.file) {
+      offer.letterheadUrl = `/uploads/${req.file.filename}`;
+      if (saveAsCompanyLetterhead === 'true' || saveAsCompanyLetterhead === true) {
+        const company = await Company.findById(offer.company);
+        if (company) {
+          if (!company.letterhead) company.letterhead = {};
+          company.letterhead.url = offer.letterheadUrl;
+          if (letterheadHeaderHeight !== undefined) company.letterhead.headerHeight = offer.letterheadHeaderHeight;
+          if (letterheadFooterHeight !== undefined) company.letterhead.footerHeight = offer.letterheadFooterHeight;
+          await company.save();
+        }
+      }
+    } else if (removeLetterheadImage === 'true') {
+      offer.letterheadUrl = '';
+    }
+
+    if (useLetterhead !== undefined) offer.useLetterhead = useLetterhead === true || useLetterhead === 'true';
+    if (includeSignAndSeal !== undefined) offer.includeSignAndSeal = includeSignAndSeal === true || includeSignAndSeal === 'true';
     if (status !== undefined) {
       offer.status = status;
       if (status === 'Sent' && !offer.sentAt) offer.sentAt = new Date();
@@ -275,6 +361,7 @@ exports.updateOfferLetter = async (req, res) => {
 
     const populatedOffer = await OfferLetter.findById(offer._id)
       .populate('company')
+      .populate('user', 'name email role designation department phone profilePicture')
       .populate('salaryStructure', 'name code employmentType')
       .populate('createdBy', 'name email designation');
 
@@ -422,12 +509,28 @@ exports.sendOfferLetterEmail = async (req, res) => {
       </div>
     `;
 
+    const pdfBuffer = await generateOfferLetterPdf(offer);
+    const filename = `OfferLetter-${(offer.offerNumber || offer._id).toString().replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf`;
+
     const emailResult = await sendEmail(
       offer.candidateEmail,
       subject,
       emailHtml,
-      { companyId: offer.company?._id }
+      {
+        companyId: offer.company?._id,
+        attachments: [
+          {
+            filename,
+            content: pdfBuffer,
+            contentType: 'application/pdf',
+          },
+        ],
+      }
     );
+
+    if (!emailResult.success) {
+      return res.status(500).json({ message: emailResult.error || 'Failed to send offer letter email' });
+    }
 
     offer.status = 'Sent';
     offer.sentAt = new Date();
@@ -435,12 +538,41 @@ exports.sendOfferLetterEmail = async (req, res) => {
     await offer.save();
 
     res.json({
-      message: `Offer letter successfully dispatched to ${offer.candidateEmail}`,
+      message: `Offer letter PDF successfully dispatched to ${offer.candidateEmail}`,
       senderType: emailResult.senderType,
       sentAt: offer.sentAt,
     });
   } catch (error) {
     console.error('Error sending offer letter email:', error);
     res.status(500).json({ message: 'Failed to send offer letter email', error: error.message });
+  }
+};
+
+// @desc    Download Offer Letter as A4 PDF (with letterhead)
+// @route   GET /api/offer-letters/:id/pdf
+// @access  Private (Admin / HR)
+exports.downloadOfferLetterPdf = async (req, res) => {
+  try {
+    const offer = await OfferLetter.findById(req.params.id)
+      .populate('company')
+      .populate('salaryStructure');
+
+    if (!offer) {
+      return res.status(404).json({ message: 'Offer letter not found' });
+    }
+
+    if (req.user.role !== 'Super Admin' && offer.company?._id?.toString() !== req.companyId?.toString()) {
+      return res.status(403).json({ message: 'Not authorized' });
+    }
+
+    const pdfBuffer = await generateOfferLetterPdf(offer);
+    const filename = `OfferLetter-${(offer.offerNumber || offer._id).toString().replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf`;
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.send(pdfBuffer);
+  } catch (error) {
+    console.error('Error generating offer letter PDF:', error);
+    res.status(500).json({ message: 'Failed to generate offer letter PDF', error: error.message });
   }
 };
