@@ -34,7 +34,7 @@ const faqItemSchema = mongoose.Schema(
 const siteContentSchema = mongoose.Schema(
   {
     branding: {
-      platformName: { type: String, default: 'Global Infotech' },
+      platformName: { type: String, default: 'Nexora' },
       tagline: { type: String, default: 'Enterprise Cloud Hub' },
       logoUrl: { type: String, default: '' }
     },

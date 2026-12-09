@@ -740,9 +740,9 @@ const getTransactionInvoice = async (req, res) => {
       invoiceDate: transaction.paidAt,
       dueDate: transaction.paidAt,
       seller: {
-        platformName: siteContent?.branding?.platformName || 'Global Infotech',
+        platformName: siteContent?.branding?.platformName || 'Nexora',
         logoUrl: siteContent?.branding?.logoUrl || '',
-        companyName: `${siteContent?.branding?.platformName || 'Global Infotech'} India Pvt. Ltd.`,
+        companyName: `${siteContent?.branding?.platformName || 'Nexora'} India Pvt. Ltd.`,
         address: siteContent?.contactInfo?.address || 'Global Infotech Towers, Powai IT Park, Mumbai, Maharashtra 400076',
         gstNumber: '27AABCG1234F1Z8',
         sacCode: '998313', // IT SaaS Services SAC Code

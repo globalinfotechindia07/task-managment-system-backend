@@ -29,7 +29,7 @@ exports.getPublicContent = async (req, res) => {
     // Return sanitized object without exposing secret key
     const sanitized = {
       branding: content.branding || {
-        platformName: 'Global Infotech',
+        platformName: 'Nexora',
         tagline: 'Enterprise Cloud Hub',
         logoUrl: ''
       },
